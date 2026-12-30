@@ -1,18 +1,20 @@
 # NourishGenie — Image Service
 
-**AI-assisted food recognition, nutrition estimation and interactive meal refinement.**
+**Quantity-aware visual food recognition, portion intelligence, nutrition estimation and interactive refinement.**
 
 [System documentation](README.md) · [Android](android.README.md) · [iOS](ios.README.md) · [API gateway](api-gateway.README.md) · [User service](user_service.README.md)
 
 The Image Service is the visual intelligence component of NourishGenie. It converts user-submitted food photographs into structured nutritional estimates, enables users to clarify or correct those estimates, recognises ingredients for recipe discovery and coordinates with the User Service to persist food entries and feedback.
 
-This document describes the supplied implementation and changes through **30 December 2026**. The latest supplied Image Service integration is the December 28 screened-recipe backend update, considered alongside the subsequent shared backend and mobile integration work. Implementation details are distinguished from reported deployment behaviour and planned improvements.
+This document describes the supplied implementation and changes through **30 December 2026**. This revision reviews the Image Service and User Service application files supplied on 30 December, together with two Android analysis screenshots and the previous shared backend and mobile integration work. Implementation details are distinguished from reported deployment behaviour and planned improvements.
 
 ## Contents
 
 - [Service overview](#1-service-overview)
 - [Architecture and technology](#2-architecture-and-technology)
 - [Image intake and food recognition](#3-image-intake-and-food-recognition)
+  - [Visual food quantification and portion intelligence](#34-visual-food-quantification-and-portion-intelligence)
+  - [Observed mobile results](#35-observed-mobile-results)
 - [Nutrition estimation and provenance](#4-nutrition-estimation-and-provenance)
 - [Interactive clarification](#5-interactive-clarification)
 - [Feedback and corrections](#6-feedback-and-corrections)
@@ -51,7 +53,7 @@ flowchart TB
     A["Android / iOS"] --> GW["API gateway"]
     GW --> I["Image Service · Flask"]
     I --> R[("Redis")]
-    I --> O["OpenAI · vision / text"]
+    I --> O["AI inference · vision / text"]
     I --> S["Subscription Service"]
     I --> U["User Service"]
     U --> P[("PostgreSQL · user data / feedback")]
@@ -66,7 +68,7 @@ flowchart TB
 | Python 3.11 / Flask | HTTP API, request orchestration and validation |
 | Gunicorn | Containerised WSGI application serving |
 | Pillow | Image parsing, format validation, resizing and conversion |
-| OpenAI | Multimodal food recognition and text-based generation or recovery |
+| Multimodal inference integration | Multimodal food recognition and text-based generation or recovery |
 | Redis / redis-py | Analysis caching, Q&A state, subscription status caching and operational counters |
 | Requests | Pooled HTTP requests to upstream services |
 | PyJWT | Access-token validation |
@@ -123,6 +125,57 @@ The recognition pipeline interprets the dish and visible ingredients, estimates 
 
 Image evidence is inherently limited: hidden ingredients, cooking oil, sauces, precise serving weights, recipe substitutions and cross-contact conditions cannot reliably be inferred from appearance.
 
+### 3.4. Visual food quantification and portion intelligence
+
+The Image Service uses a quantity-aware multimodal recognition prompt in `analyze_food_image()`, shared by its standard and comprehensive analysis modes. The goal is to recognise the pictured food and its visible quantity rather than defaulting to a single serving regardless of the image.
+
+| Capability | Current implementation |
+| --- | --- |
+| Discrete unit recognition | Instructs the model to count separate visible edible units, including breads, fruit and protein pieces. |
+| Identical food grouping | Two identical buns are one food type with two pieces, not a two-component dish. |
+| Mixed-plate analysis | Different foods are represented as separate components; their complete nutrient estimates are aggregated. |
+| Visual portion estimation | Model instructions consider plate diameter, fill fraction, mound height, familiar reference objects and approximate density; handheld items may use direct dimensional estimates. |
+| Quantity representation | `servingSize` contains a count and estimated combined weight where possible; comprehensive attributes can include `portionSize` and confidence. |
+| Nutrition scaling | Both analysis prompts request nutrients for the full pictured serving using the supported identity, count and estimated mass. |
+| Interactive refinement | When the user supplies a changed portion with parseable gram values, supported nutrient values are recomputed from the original baseline and the ratio of new to original mass. |
+
+```mermaid
+flowchart TD
+    A["Food photograph"] --> B["Visual recognition and disambiguation"]
+    B --> C["Count visible separate units"]
+    B --> D["Identify different food types"]
+    C --> E["Group identical units; estimate total mass"]
+    D --> E
+    E --> F["Estimate full-serving nutrients"]
+    F --> G["Completeness checks and component aggregation"]
+    G --> H["Mobile analysis: serving, confidence, nutrition"]
+    H --> I["Optional clarification / baseline-based refinement"]
+    H --> J["Feedback and correction records"]
+```
+
+For example, two bagels should be represented as two units of one food type; four discernible bacon rashers should be represented as four rashers. On a plate with eggs, bacon and toast, the different food types should retain separate component estimates. These are intended behaviours, not asserted test results for those particular foods.
+
+The prompt supplies a geometric approximation for piled food on a plate: volume in millilitres is estimated from plate area, fill fraction, mound height and a shape factor; approximate density can convert that volume to mass. These calculations are requested of the model, not an independently calibrated depth sensor or measured weighing mechanism.
+
+This implementation is prompt-guided visible counting, not a separate verified object-detection/counting model. Occluded, overlapping, cut or visually indistinguishable units may remain ambiguous. A count does not establish edible mass, and a mass estimated from a photograph is not a measured weight. The mixed-plate compatibility summary counts food components rather than necessarily counting every individual piece on the plate.
+
+**Source traceability:** `analyze_food_image()` (shared visual disambiguation and count instructions, standard/comprehensive prompts); `retry_nutrition_estimation()` (portion-aware estimate recovery); `apply_comprehensive_answers_to_analysis()` (baseline-based gram-ratio refinement); `finalize_food_analysis_nutrition()` (completeness and aggregate checks); and `convert_comprehensive_to_legacy_format()` (mobile-compatible food/component representation).
+
+### 3.5. Observed mobile results
+
+The following observations come from Android screenshots supplied by the developer on 30 December 2026. They are recorded as application-output evidence, rather than validated food-composition measurements.
+
+| Screen | Displayed recognition / quantity | Displayed confidence |
+| --- | --- | --- |
+| Banana | Banana; 3 pieces, 360 g; one grouped food type | 89% |
+| Mixed plate | Scotch egg + roasted potatoes + steamed green beans; mixed plate (3 items) | 80% |
+
+Both screenshots show nutritional output and the positive/negative accuracy-feedback controls. The banana screenshot also shows a diary-saving action, while the mixed plate shows an Improve Accuracy entry point.
+
+**Open validation finding:** the banana result displays 89 kcal and 23 g carbohydrate for a serving described as 360 g. Those values resemble a per-100-g reference rather than the stated full serving. The previously supplied USDA raw-banana record (FDC ID 173944) lists 89 kcal per 100 g; if 360 g were the edible mass of the same raw food, the corresponding reference calculation would be approximately 320 kcal (89 × 360 / 100). The image alone cannot establish edible mass or the actual value. This is a suspected serving-basis mismatch, not a confirmed root cause or a resolved defect.
+
+The current finaliser accepts complete positive-energy primary model estimates without independently reconciling them against the serving mass. Trace the initial response, nutrition finalisation, compatibility transformation and mobile rendering before attributing the discrepancy to a particular layer. Do not use these screenshots as proof of measured nutritional accuracy.
+
 ## 4. Nutrition estimation and provenance
 
 ### 4.1. Estimate lifecycle
@@ -137,14 +190,14 @@ The service attempts to preserve valid primary vision estimates. Incomplete or i
 4. Mark nutrition unavailable if recovery fails to produce a usable estimate.
 5. Aggregate compatible estimates for mobile responses without fabricating a complete total from an incomplete component.
 
-Zero grams of a particular macronutrient can be legitimate. Missing values and invalid results are not treated as equivalent to zero.
+Zero grams of a particular macronutrient can be legitimate. Missing values and invalid results are not treated as equivalent to zero. Completeness validation is distinct from serving-basis validation; a complete estimate can still be inconsistent with the stated quantity.
 
 ### 4.2. Mobile response semantics
 
 | Field | Meaning |
 | --- | --- |
 | `analysis.name` / `foodName` | Recognised food name |
-| `analysis.servingSize` | Estimated serving description |
+| `analysis.servingSize` | Estimated serving description, including visible count and combined mass where available |
 | `analysis.ingredients` | Recognised or model-estimated ingredients |
 | `analysis.calories` | Estimated energy in kcal, or null if unavailable |
 | `analysis.protein`, `carbs`, `fat` | Estimated macronutrients in grams, or null if unavailable |
@@ -175,7 +228,7 @@ sequenceDiagram
     participant M as Mobile client
     participant I as Image Service
     participant R as Redis
-    participant O as OpenAI
+    participant O as Inference provider
     M->>I: Analyze image with enableQA=true
     I->>O: Structured visual analysis
     O-->>I: Items, estimates, questions
@@ -239,7 +292,13 @@ The older `/submit-correction` and `/get-corrections` routes remain registered f
 
 ### 6.2. Feedback loop and future learning
 
-Structured feedback provides material for evaluating recognition errors, understanding recurring corrections and improving future models or prompts. Capturing a correction does not automatically retrain the underlying OpenAI model, and there is no demonstrated continuous-learning or calibrated accuracy system in this supplied implementation.
+Structured feedback provides material for evaluating recognition errors, understanding recurring corrections and improving future models or prompts. The developer is pursuing a domain-specific food intelligence model, with feedback and correction records forming a potential source of evaluation and training examples.
+
+The supplied User Service implements authenticated `POST /feedback/submit`, `POST /feedback` and `POST /feedback/corrections`. Its `food_feedback_events` records can include account and session association, image hash, model version, original prediction, feedback type, correction, optional taxonomy/error metadata and creation time. Correction updates are scoped to the authenticated account. Deduplication is implemented, with different key construction across the two creation routes.
+
+The mobile feedback controls and database persistence provide a foundation for future model evaluation; they do not demonstrate an automated training pipeline. The existing free-text handler uses basic pattern-based redaction, which is not comprehensive anonymisation. Prediction records and image hashes remain potentially identifiable or linkable. Retaining feedback for product operation is distinct from authorisation to reuse it for model development.
+
+Recommended development stages are to curate properly authorised examples, review labels and uncertainty, separate quantity/identity/nutrition errors, evaluate on held-out examples and version the resulting model or prompt changes. Positive user feedback is not equivalent to measured nutrition or a verified count. Model training, dataset governance and deployment of a custom model should be documented as separate milestones when evidenced.
 
 For future evaluation, retain a clear distinction between the original prediction, the user correction, independent ground truth where available, and any subsequently deployed model or prompt version.
 
@@ -467,8 +526,8 @@ Use `correctionType: option` with the actual `selectedOption` when selecting a r
 
 | Variable | Purpose / supplied default |
 | --- | --- |
-| `OPENAI_API_KEY` | Required model credential; secret |
-| `OPENAI_MODEL` | Configurable model identifier; app default `gpt-4o-mini` |
+| Inference credential | Required provider credential; secret (see private deployment configuration) |
+| Inference model identifier | Configurable model selection; exact identifier omitted from public documentation |
 | `JWT_SECRET` | JWT verification secret; configure a strong deployment-specific value |
 | `INTERNAL_SERVICE_SECRET` | Authenticated internal service communication; secret |
 | `REDIS_URL` | Redis connection URL; secret when credentials included |
@@ -482,13 +541,15 @@ Use `correctionType: option` with the actual `selectedOption` when selecting a r
 | `MAX_IMAGE_PIXELS` | Maximum image pixel count; 50000000 |
 | `SUBSCRIPTION_CACHE_TTL` | Entitlement cache freshness; 90 seconds |
 | `SUBSCRIPTION_STALE_TTL` | Stale entitlement window; 86400 seconds |
-| `OPENAI_API_TIMEOUT` | Configured API timeout; 40 seconds |
-| `OPENAI_CONNECT_TIMEOUT`, `OPENAI_READ_TIMEOUT` | Upstream HTTP timeout controls |
+| Inference API timeout | Configured timeout; 40 seconds in supplied source |
+| Inference connection and read timeouts | Upstream HTTP timeout controls |
 | `IMAGE_LATENCY_BUDGET_MS` | Image processing latency budget; 45000 |
 | `RECIPES_LATENCY_BUDGET_MS` | Recipe generation latency budget; 45000 |
 | `SERVICE_HTTP_POOL_CONNECTIONS`, `SERVICE_HTTP_POOL_MAXSIZE` | HTTP connection pool sizing |
 | `NON_FOOD_STRIKE_LIMIT`, `NON_FOOD_STRIKE_WINDOW` | Non-food strike policy; 5 and 3600 seconds |
 | `METRICS_ENABLED`, `METRICS_PATH`, `METRICS_AUTH_TOKEN` | Metrics enablement, route and access configuration |
+
+Provider-specific environment variable names and model identifiers are intentionally omitted from this public guide. These descriptions are configuration categories, not replacement environment variables; consult the private source and deployment settings for exact names.
 
 ### 11.2. Optional USDA reference configuration
 
@@ -563,11 +624,11 @@ This architecture describes engineering controls, not a completed penetration te
 
 | Endpoint | Behaviour |
 | --- | --- |
-| `/health` | Redis connectivity and JSON round-trip, OpenAI credential presence, optional User Service health diagnostic; returns HTTP 200 with a healthy/unhealthy payload |
-| `/readiness` | Checks Redis, configured OpenAI credentials and User Service health response; returns 200 when ready or 503 when dependencies fail |
+| `/health` | Redis connectivity and JSON round-trip, inference credential presence, optional User Service health diagnostic; returns HTTP 200 with a healthy/unhealthy payload |
+| `/readiness` | Checks Redis, configured inference credentials and User Service health response; returns 200 when ready or 503 when dependencies fail |
 | `/metrics` | Operational telemetry when enabled and configured |
 
-A successful liveness response is not proof that all upstream dependencies are ready. Neither probe performs a real OpenAI recognition request. Use an authenticated integration smoke test to verify end-to-end functionality.
+A successful liveness response is not proof that all upstream dependencies are ready. Neither probe performs a real inference recognition request. Use an authenticated integration smoke test to verify end-to-end functionality.
 
 Structured logs and errors support request correlation across the gateway and participating services. Capture the request ID and examine corresponding upstream dependency events rather than relying solely on a mobile error message.
 
@@ -598,6 +659,8 @@ The following acceptance checks are recommended before a production release. The
 | Authentication and entitlement | Unauthenticated requests fail; known unentitled callers cannot receive primary AI-paid output; outage behaviour is tested separately |
 | Upload validation | Invalid file, empty upload, oversized image and unsupported format return distinct errors |
 | Food recognition | Representative single- and multi-component food images return compatible analysis fields |
+| Visible counting | Compare predicted counts with independently labelled images of distinct and overlapping pieces, including bagels, bacon rashers, fruit and mixed plates |
+| Serving-basis verification | Compare stated count/mass with full-serving nutrients; include the 360 g banana discrepancy as a regression case |
 | Nutrition recovery | Valid initial estimates survive; incomplete estimates recover or become unavailable |
 | Q&A | New session ownership, valid/invalid answers, duplicate answers, skip, expiry and concurrent submissions behave correctly |
 | Deterministic computation | Repeated refinement does not compound portion adjustments or add speculative cooking fats |
@@ -611,7 +674,7 @@ The following acceptance checks are recommended before a production release. The
 | Mobile parity | Android and iOS display unknown nutrients, correction states and screened recipe limitations consistently |
 | Monitoring | Readiness, logs and metrics reflect dependency failures and request outcomes |
 
-Use synthetic fixtures for automated tests and consented, independently assessed examples for recognition evaluation. Include culturally diverse meals, composite dishes, different lighting, portion presentations and relevant language cases. Track nutrition estimation error separately from food identification accuracy and question usefulness.
+Use synthetic fixtures for automated tests and consented, independently assessed examples for recognition evaluation. Include culturally diverse meals, composite dishes, different lighting, portion presentations and relevant language cases. Track exact-count agreement, food-type recognition, portion-mass estimation error, nutrient estimation error and question usefulness separately. Do not report a model confidence score as an empirical accuracy percentage.
 
 ## 15. Engineering evolution
 
@@ -636,7 +699,8 @@ The December integration work reported successful screened meal recommendations 
 
 | Current limitation | Proposed direction |
 | --- | --- |
-| Visual recognition cannot establish actual ingredient quantities | Evaluate portion-reference prompts and user-confirmed serving information |
+| Visible counts are predictions; image-derived weight is uncertain | Evaluate manually labelled counts and measured edible portions separately |
+| Nutrient completeness does not guarantee full-serving scaling | Reconcile serving basis and validate against independent food reference and measured-portion examples |
 | Hidden ingredients and cross-contact cannot be verified from images | Preserve explicit unverified status, use independently sourced evidence and improve review workflows |
 | Automatic-save meal type is fixed to lunch in the supplied helper | Derive meal type from the approved user-selected or time-aware context and expose confirmed entry identity |
 | General macro suggestions use AI-provided constraints rather than the screened policy | Align allergy-sensitive uses with the authoritative User Service contract |
@@ -645,7 +709,7 @@ The December integration work reported successful screened meal recommendations 
 | USDA recipe totals depend on ingredient matching and assumptions | Improve mapping quality and distinguish ingredient-weight estimates from measured prepared-food values |
 | Feedback capture does not train a model automatically | Build controlled feedback evaluation and versioned model/prompt improvement |
 | Ingredient cache key does not include locale in the supplied handler | Evaluate localisation-aware cache versioning before changing compatibility |
-| Health only checks configured OpenAI credentials | Add separate bounded synthetic provider checks and alerting |
+| Health only checks configured inference credentials | Add separate bounded synthetic provider checks and alerting |
 | Entitlement dependency outage policy permits fail-open behaviour | Review the availability versus entitlement enforcement trade-off |
 | Entitlement and correction routes have different guard patterns | Review entitlement, rate limiting and abuse controls across every generation surface |
 

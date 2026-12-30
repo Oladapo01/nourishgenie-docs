@@ -2,7 +2,7 @@
 
 **Culturally aware nutrition tracking and personalised meal discovery for Android and iOS.**
 
-NourishGenie combines a mobile food diary, AI-assisted food recognition, personalised nutrition goals, meal recommendations, analytics and achievement-based engagement. It is designed to make nutrition tracking useful across different cuisines, dietary preferences and daily routines, rather than treating every user's food habits as identical.
+NourishGenie combines a mobile food diary, AI-assisted food recognition and visible quantity estimation, personalised nutrition goals, meal recommendations, analytics and achievement-based engagement. It is designed to make nutrition tracking useful across different cuisines, dietary preferences and daily routines, rather than treating every user's food habits as identical.
 
 [Visit NourishGenie](https://nourishgenie.co.uk/) · [Android documentation](android.README.md) · [iOS documentation](ios.README.md) · [Backend documentation](#backend-services)
 
@@ -31,6 +31,7 @@ NourishGenie combines a mobile food diary, AI-assisted food recognition, persona
   - [Subscription service](#5-subscription-service)
   - [Email service](#6-email-service)
   - [Scheduled food catalogue ingestion](#scheduled-food-catalogue-ingestion)
+- [Visual food intelligence and feedback](#visual-food-intelligence-and-feedback)
 - [Meal intelligence and allergy screening](#meal-intelligence-and-allergy-screening)
 - [Nutrition data and provenance](#nutrition-data-and-provenance)
 - [Reliability, privacy and security](#reliability-privacy-and-security)
@@ -42,7 +43,7 @@ NourishGenie combines a mobile food diary, AI-assisted food recognition, persona
 
 | Capability | What it provides |
 | --- | --- |
-| Food tracking | Photo-assisted identification, food entry logging and a daily nutrition summary |
+| Food tracking | Photo-assisted identification, visible food-unit counting, mixed-plate component analysis, portion estimates and daily nutrition tracking |
 | Personalised nutrition | Nutrition targets informed by onboarding information, preferences and goals |
 | Discover Meals | Meal ideas informed by cuisine preferences, recent food history, dietary requirements and the user's local meal period |
 | Allergy preferences | Declared allergens and consent managed by the user; preliminary screening of generated suggestions against the recorded requirements |
@@ -54,6 +55,8 @@ The product is intended to support everyday food-related decisions. Food recogni
 
 ## Engineering highlights
 
+- **Quantity-aware visual intelligence:** distinguishes visible edible units from food types, groups identical foods, separates mixed plates, and estimates nutrition for the pictured serving rather than assuming a single unit.
+- **User-driven accuracy refinement:** structured clarification and correction workflows support evaluation and ongoing development of food intelligence.
 - **Contextual recommendation pipeline:** integrates cultural preference, food history, nutrition goals, dietary requirements and the user's local meal period before generating meal candidates.
 - **Independent screening:** separates AI generation from application-side ingredient and allergen checks; conflicting or ambiguous candidates are excluded rather than displayed to meet a target count.
 - **Data provenance:** combines USDA FoodData Central reference data with explicitly labelled AI-estimated nutrition when a suitable reference is unavailable.
@@ -80,8 +83,8 @@ flowchart TB
     M[("MinIO")]
     AI["AI providers"]
     FDC["USDA FoodData Central"]
-    PAY["Payment integrations"]
-    SMTP["SMTP delivery"]
+    PAY["Native Apple / Google store billing"]
+    MAIL["Cloudflare Email Sending"]
 
     A --> E
     I --> E
@@ -103,7 +106,7 @@ flowchart TB
     S --> PAY
     AU -. email events .-> R
     R -. events .-> EM
-    EM --> SMTP
+    EM --> MAIL
     W --> FDC
     W --> DB
 ```
@@ -281,7 +284,7 @@ Only a confirmed entry is treated as logged. Remaining suggestions are kept for 
 | API gateway | Routing, request controls and edge-to-service communication | [API gateway](api-gateway.README.md) |
 | Authentication | Identity, access and refresh tokens, account lifecycle and recovery | [Auth service](auth_service.README.md) |
 | User | Profile, onboarding, food entries, nutrition summaries, recommendation policy, analytics and achievements | [User service](user_service.README.md) |
-| Image | AI-assisted food image analysis and nutrition estimation | [Image service](image_service.README.md) |
+| Image | AI-assisted visual recognition, food counting, portion estimation and nutrition refinement | [Image service](image_service.README.md) |
 | Subscription | Entitlement and billing-related operations, payment integration | [Subscription service](subscription_service.README.md) |
 | Email | Transactional email delivery and asynchronous email events | [Email service](email_service.README.md) |
 
@@ -323,7 +326,7 @@ The gateway coordinates transport and routing while service-specific business lo
 
 **Purpose:** Core nutrition and personalisation domain, including profiles, food logging, meal discovery, goals, analytics and achievements.
 
-**Technology:** Python, Flask, PostgreSQL, Redis, MinIO, OpenAI and USDA food-reference integration.
+**Technology:** Python, Flask, PostgreSQL, Redis, MinIO, AI inference integration and USDA food-reference integration.
 
 **Responsibilities:**
 
@@ -350,19 +353,21 @@ The recommendation pipeline is described in [Meal intelligence and allergy scree
 
 ### 4. Image service
 
-**Purpose:** AI-assisted food and ingredient recognition, nutrition estimation and correction workflows.
+**Purpose:** Quantity-aware visual food and ingredient recognition, portion estimation, nutrition analysis and correction workflows.
 
 **Technology:** Python, Flask, Redis and vision AI.
 
 **Responsibilities:**
 
 - Receive and validate food or ingredient image submissions.
-- Request AI-assisted food or ingredient identification and estimate nutrition where applicable.
-- Process supported clarification and correction inputs.
+- Identify visible food types, count discernible pieces, slices and units, and separate mixed-plate components.
+- Estimate serving mass using visual context, including dimensions, plate geometry and approximate food density; keep measured and inferred quantities distinct.
+- Estimate energy and nutrients for the full pictured portion, and support quantity-based refinement where a numerical baseline is available.
+- Process clarification and correction inputs, with feedback records maintained by the User Service.
 - Enforce relevant access and usage controls before AI-assisted operations.
 - Return structured analysis information, including limitations of estimated results.
 
-**Representative routes:** `POST /analyze-food`, `POST /analyze-ingredients`, `POST /submit-qa`, `POST /get-corrections`, `POST /submit-correction`.
+**Representative routes:** `POST /analyze-food`, `POST /analyze-ingredients`, `POST /submit-qa`, `POST /analysis/corrections`, `POST /analysis/corrections/submit`. Legacy correction routes remain available for compatibility.
 
 A food recognition confidence value is not proof that a nutritional estimate or allergy assessment is accurate.
 
@@ -372,7 +377,7 @@ A food recognition confidence value is not proof that a nutritional estimate or 
 
 **Purpose:** Subscription lifecycle, account entitlement state and payment-related backend operations.
 
-**Technology:** Python, Flask, PostgreSQL and Stripe integration.
+**Technology:** Python, Flask, PostgreSQL and native Apple / Google store billing integration.
 
 **Responsibilities:**
 
@@ -380,7 +385,7 @@ A food recognition confidence value is not proof that a nutritional estimate or 
 - Support subscription lifecycle actions and promotional code operations.
 - Process configured payment provider events, and maintain the corresponding backend entitlement state.
 
-**Representative routes:** `GET /status`, `GET /plans`, `POST /start`, `POST /cancel`.
+**Representative routes:** `GET /status`, `GET /plans`; see the Subscription Service guide for platform purchase verification and callback contracts.
 
 Native purchase flows and provider callbacks depend on the relevant platform and environment. The presence of a client-side billing SDK does not itself establish that a production billing path has been enabled.
 
@@ -390,7 +395,7 @@ Native purchase flows and provider callbacks depend on the relevant platform and
 
 **Purpose:** Transactional email delivery, separated from request-serving authentication operations.
 
-**Technology:** Python, Flask, Redis Pub/Sub and SMTP.
+**Technology:** Python, Flask, Redis Pub/Sub and Cloudflare Email Sending (direct API or optional Worker transport).
 
 **Responsibilities:**
 
@@ -415,11 +420,45 @@ The service-local route examples above are illustrative, not exhaustive. Externa
 | API gateway | Node.js, Express |
 | Python APIs | Python 3.11, FastAPI, Flask, Gunicorn (WSGI services) |
 | Data | PostgreSQL, Redis, MinIO |
-| AI and data integrations | OpenAI meal generation, vision AI, USDA FoodData Central |
+| AI and data integrations | AI-assisted meal generation, multimodal visual inference, USDA FoodData Central |
 | Infrastructure | Docker, Railway, Cloudflare |
-| Billing and email | Stripe integration, platform-specific purchase flows, SMTP |
+| Billing and email | Native Apple / Google store purchase flows, Cloudflare Email Sending |
 
 The separate service guides provide configuration and endpoint detail. Consult the corresponding current source and deployment configuration for the definitive contract.
+
+## Visual food intelligence and feedback
+
+NourishGenie distinguishes the identity of a food from the number of visible edible units and the estimated mass of the pictured portion. The multimodal analysis instructions explicitly request counts for discernible items, including bakery products, fruit and individual protein pieces. Identical items are grouped under one food type; different foods on a mixed plate are represented as separate components.
+
+| Analysis capability | Implementation |
+| --- | --- |
+| Food identification | Use appearance, texture, visible ingredients and regional food characteristics |
+| Visual quantity recognition | Count separable pieces, slices or units where discernible |
+| Mixed-plate recognition | Distinguish different food types and estimate each component |
+| Portion intelligence | Estimate mass from count and visual dimensions, plate geometry and density where applicable |
+| Nutritional estimation | Request nutrients for the full serving and aggregate complete component estimates |
+| Clarification and feedback | Refine supported portion inputs and capture user assessment and corrections |
+
+```mermaid
+flowchart LR
+    A["Food photograph"] --> B["Food identity and visible quantity"]
+    B --> C["Component grouping and portion estimate"]
+    C --> D["Nutritional estimation"]
+    D --> E["Review and clarification"]
+    E --> F["Confirmed diary entry"]
+    E --> G["Structured feedback"]
+    G -. authorised evaluation .-> H["Future model improvement"]
+```
+
+**Observed application behaviour (30 December 2026):** Android screenshots supplied by the developer show a banana result labelled “3 pieces, 360g” with an 89% confidence indicator, and a mixed plate identifying Scotch egg, roasted potatoes and steamed green beans as three items with an 80% confidence indicator. These are demonstrations of the displayed count, component grouping and feedback interface, not independently confirmed counts, weighed portions or accuracy benchmarks.
+
+The banana example also displays 89 kcal despite the stated 360 g portion. That raises a possible per-100-g versus full-serving scaling discrepancy. Count recognition is a separate capability from accurate nutrient estimation; the current pipeline checks nutrient completeness but does not establish that every complete primary estimate is scaled correctly. See the [Image Service guide](image_service.README.md#34-visual-food-quantification-and-portion-intelligence) for implementation and evaluation details.
+
+### Continuous improvement and model development
+
+The application captures structured positive or negative feedback and user corrections, linked to the prediction and its model version. The User Service persists those records. This provides a foundation for analysing recurring recognition errors, evaluating serving-size and nutrition estimates, and developing a domain-specific food intelligence model.
+
+The developer is pursuing independent model development. The current product uses a multimodal inference integration; the existing feedback collection is not evidence of automatic retraining or deployment of a proprietary trained foundation model. Future training and evaluation must use appropriately authorised data, with privacy safeguards, quality review and held-out test examples. A user confirmation is useful feedback but is not automatically objective nutritional ground truth.
 
 ## Meal intelligence and allergy screening
 
@@ -492,7 +531,7 @@ For the 28 December 2026 development/deployment check, the reported database con
 - Keep ingestion and database migration work outside normal meal generation requests.
 - Use health checks, structured operational logs and service monitoring to diagnose failures.
 
-Health and operational monitoring also includes the project's Prometheus and Grafana observability tooling, with PostgreSQL connection pooling via PgBouncer where configured.
+Health and operational monitoring includes structured logs and Prometheus-compatible instrumentation, with PostgreSQL connection pooling via PgBouncer where configured. See [Infrastructure and Observability](infrastructure.README.md) for deployment details and monitoring configuration that remains to be verified.
 
 These measures describe implemented design mechanisms, not a claim that the entire system has been independently security-audited or certified. Allergy preferences and food histories are sensitive user data; limits on logging and access are especially important.
 
@@ -516,6 +555,7 @@ Recommended verification before releasing changes:
 | --- | --- |
 | Authentication | Expired-token recovery, account isolation, OAuth and logout |
 | Food tracking | Confirmed entry persistence, dashboard refresh, error and duplicate-write handling |
+| Visual food intelligence | Visible unit counts, food-type grouping, mixed-plate separation, portion estimates, full-serving nutrient scaling and correction persistence |
 | Meals | Relevant allergy conflicts, ambiguous ingredients, no-match response, cache hits, preference invalidation and local meal-period changes |
 | Nutrition | Reference matching, incomplete data handling and estimate labels |
 | Mobile experience | Native navigation, loading and refresh, accessibility, localisation, release build behaviour |
@@ -530,7 +570,8 @@ Areas for continued development, rather than promises of currently released feat
 - Expand food-reference coverage across cuisines and regional ingredients.
 - Improve ingredient terminology, multilingual screening coverage and evidence provenance.
 - Develop professionally reviewed recipe coverage and a controlled evidence review workflow.
-- Improve the accuracy feedback loop for food recognition and nutritional estimates.
+- Improve the accuracy feedback loop for food recognition, visual quantity estimation and nutritional estimates.
+- Develop and evaluate a domain-specific food intelligence model using appropriately authorised, quality-controlled correction and evaluation data.
 - Continue mobile accessibility, synchronisation and performance improvements.
 - Evaluate integrations with external health and fitness ecosystems.
 
