@@ -1,682 +1,696 @@
-# User Service
+# NourishGenie — User Service
+
+**The nutrition, personalisation, food diary and engagement domain of NourishGenie.**
+
+[System documentation](README.md) · [Android](android.README.md) · [iOS](ios.README.md) · [API gateway](api-gateway.README.md) · [Image service](image_service.README.md)
+
+The User Service is a Python microservice responsible for the user's nutrition profile, food history, goals, meal recommendations, allergy preferences, analytics and achievements. Both native mobile applications use its shared backend contract through the API gateway. The service also coordinates nutritional reference data and the policy governing recipe delivery.
+
+This document describes the supplied implementation and changes through **30 December 2026**. It distinguishes deployed behaviour reported during integration testing, source-level implementation and future work.
+
+## Contents
+
+- [Service overview](#1-service-overview)
+- [Architecture and technology](#2-architecture-and-technology)
+- [User profile and food tracking](#3-user-profile-and-food-tracking)
+- [Personalised meal intelligence](#4-personalised-meal-intelligence)
+- [Allergy preferences and recipe policy](#5-allergy-preferences-and-recipe-policy)
+- [USDA FoodData Central and data provenance](#6-usda-fooddata-central-and-data-provenance)
+- [Time-aware caching and concurrency](#7-time-aware-caching-and-concurrency)
+- [Analytics achievements and feedback](#8-analytics-achievements-and-feedback)
+- [API reference](#9-api-reference)
+- [Database schema and migrations](#10-database-schema-and-migrations)
+- [Configuration and deployment](#11-configuration-and-deployment)
+- [Security and privacy](#12-security-and-privacy)
+- [Observability and troubleshooting](#13-observability-and-troubleshooting)
+- [Verification and regression testing](#14-verification-and-regression-testing)
+- [Engineering evolution](#15-engineering-evolution)
+- [Known limitations and roadmap](#16-known-limitations-and-roadmap)
+
+## 1. Service overview
+
+| Domain | Responsibilities |
+| --- | --- |
+| Account data | User profile, onboarding, preferences and eligible account actions coordinated with Auth Service |
+| Nutrition | Food entry persistence, nutrition goals, daily summaries and macro information |
+| Recommendations | Culturally and time-aware meal generation, ingredient search, policy evaluation and candidate screening |
+| Allergy preferences | User-declared allergy status, consent, reference catalogue and eligibility |
+| Nutrition reference | Versioned USDA food information, conditional reference matching and provenance |
+| Analytics | Period-based nutrition reports, macro distribution, detailed data and CSV/PDF export |
+| Engagement | Badges, streaks, goals, recent achievements and weekly challenges |
+| Feedback | Capture of supported feedback events and correction options |
+| Mobile support | Structured errors, locale-aware requests, notification preferences and device-token registration |
+
+The service is a domain backend, not a medical diagnostic or food safety verification system. AI meal ideas and nutrient estimates are informational. The service does not establish actual product composition or cross-contact conditions.
+
+## 2. Architecture and technology
+
+```mermaid
+flowchart TB
+    A["Android / iOS"] --> GW["API gateway"]
+    GW --> U["User Service · Flask"]
+    U --> AUTH["Auth Service"]
+    U --> DB[("PostgreSQL / connection pool")]
+    U --> R[("Redis")]
+    U --> M[("MinIO")]
+    U --> AI["OpenAI · meal generation"]
+    U -. optional reference lookup .-> FDC["USDA FoodData Central API"]
+    WORKER["Scheduled catalogue worker"] --> ARCHIVES["USDA dataset archives"]
+    WORKER --> DB
+    U --> METRICS["Structured logs / metrics"]
+```
+
+The diagram shows logical dependencies, not network addresses or a complete access-control topology. The scheduled catalogue worker is separate from the API process; it manages reference ingestion rather than answering mobile requests.
+
+| Technology | Responsibility |
+| --- | --- |
+| Python 3.11, Flask, Gunicorn | API implementation and WSGI request serving |
+| PostgreSQL, psycopg2 | Persistent domain records and transactional queries |
+| Connection pooling | Reuse database connections and bound resource demand; PgBouncer where configured |
+| Redis | Private meal-batch caching, generation coordination and food-reference lookup caching |
+| MinIO | S3-compatible object storage for supported image workflows |
+| PyJWT | JWT-based request authentication |
+| OpenAI | Structured or prompted meal-candidate generation |
+| USDA FoodData Central | Nutritional reference datasets and optional API lookups |
+| simplemma | Lexical normalisation used by the allergen screening implementation |
+| Docker, Railway | Independent container deployment and scheduled ingestion |
+| Prometheus-compatible metrics, Grafana | Service monitoring and operational diagnosis |
+
+### Representative implementation modules
+
+These are source paths from the supplied implementation and associated patches, not an exhaustive directory tree.
+
+| File or module | Responsibility |
+| --- | --- |
+| `app.py` | Flask routes, account-scoped policy, nutrition workflows, meal generation, analytics and feedback |
+| `pooled_db.py` | Database pool and transaction helpers |
+| `services/allergen_validator.py` | Allergy-record validation, allergen terminology and independent lexical checks |
+| `services/screened_recipes.py` | Screened candidate schema, normalisation, ambiguity rules, screening and result merging |
+| `services/meal_suggestion_cache.py` | Contextual Redis cache, fixed local expiry and single-flight generation |
+| `services/reviewed_recipe_catalog.py` | Reviewed catalogue records, evidence and release validation |
+| `services/reviewed_recipe_delivery.py` | Reviewed recipe selection and delivery |
+| `services/usda_fdc.py` | USDA lookup, nutrition enrichment and provenance |
+| `services/food_reference_lookup.py` | Optional read-only local food-reference lookup |
+| `services/export_service.py` | Analytics export generation |
+| `errors/`, `metrics.py` | Structured responses, request logging and metrics |
+| `init_db.py`, `run_migrations.py`, `migrations/` | Database initialisation and versioned schema evolution |
+| `tools/catalogue_pipeline.py`, `tools/catalogue_bulk.py`, `tools/catalogue_ingest.py`, `tools/catalogue_worker.py` | Scheduled imports, draft ingestion, audit and separately controlled reviewed-release publication |
+
+## 3. User profile and food tracking
+
+### Profile and onboarding
 
-This repository contains the User Service, a core microservice for the NourishGenie application backend. It is responsible for managing user-specific data, including profiles, preferences, food entries, health metrics, achievements (badges), and AI-generated meal suggestions. It integrates with PostgreSQL for persistent data, MinIO for object storage (images), an AI/LLM provider for personalized meal suggestions, and interacts with the Auth Service for user authentication.
+Profile and onboarding records supply personalisation inputs such as dietary restrictions, nutrition goals, activity level and other supported account preferences. The authenticated user identity is resolved from the request, not accepted as an arbitrary client-selected account.
 
------
+The profile and dedicated nutrition-goals update paths share validation of goal fields. The service rejects unsupported profile fields, invalid types and invalid numeric input rather than implicitly treating it as valid data.
 
-## 1\. Overview
+### Food diary transaction
 
-The User Service acts as the central hub for all user-centric data within the NourishGenie application. It stores detailed user profiles, tracks their food consumption, calculates nutrition summaries, and manages their onboarding data and progress. By centralizing this data, the service provides a comprehensive view of a user's food tracking journey and health goals. It also manages storage for user-related images like profile pictures.
+```mermaid
+sequenceDiagram
+    participant C as Mobile client
+    participant U as User Service
+    participant P as PostgreSQL
+    C->>U: POST /food-entries
+    U->>U: Authenticate and validate input
+    U->>P: Insert account-scoped food entry
+    U->>P: Update daily nutrition summary
+    U->>P: Update badges, streaks and goals
+    U->>P: Commit transaction
+    U-->>C: HTTP 201, saved entry
+    C->>C: Update diary and remove selected meal card
+```
 
------
+The mobile food-analysis workflow is handled by the Image Service; the User Service persists the food entry once the client submits it.
 
-## 2\. Features
+The food-entry insert, daily summary update and engagement update occur in the same transaction in the supplied `add_food_entry` handler. The confirmed response includes the assigned entry ID. The clients should use that confirmation rather than treating selection of a suggestion as successful storage in itself.
 
-  * **User Profile Management**: Stores and retrieves detailed user profiles, including name, email, dietary restrictions, and notification preferences.
-  * **Onboarding Data**: Manages and processes initial user health and fitness data (age, gender, height, weight, goals, activity level) to calculate personalized nutrition goals.
-  * **Food Entry Tracking**: Allows users to add, retrieve, and delete daily food entries with detailed nutritional information.
-  * **Nutrition Summary & Goals**: Provides aggregated nutrition summaries for specific date ranges and allows users to manage their personalized daily nutrition goals.
-  * **AI-Powered Meal Suggestions**: Generates personalized food suggestions per meal type (breakfast/lunch/dinner/snack), combining the user's nutrition goals, dietary restrictions, and fitness profile with a cuisine preference inferred from their own food-logging history. See Section 5.2 for the detail — this is more involved than a simple prompt wrapper.
-  * **Achievement System (Badges)**: Awards users badges based on their activity (e.g., total entries, streaks), promoting engagement.
-  * **MinIO Object Storage Integration**: Manages storage and retrieval of user-related images (e.g., profile pictures, food photos) in MinIO buckets.
-  * **Inter-Service Communication**:
-      * **Auth Service Integration**: Syncs basic user data from the Auth Service during initial login, and forwards password change and account deletion requests to the Auth Service.
-      * **Image Service Integration**: Designed to receive food entry data from the Image Service after AI analysis.
-  * **Authentication & Authorization**: Protects all endpoints using **JWT verification**, ensuring only authenticated users can access or modify their data.
-  * **Input Validation & Field Whitelisting**: Client-supplied data is validated for type and, where applicable, bounded range before being written to the database — for example, nutrition goal values are range-checked and unknown fields in a profile update are rejected rather than silently accepted or written through unchecked.
-  * **Database Persistence**: Stores all user-related structured data (profiles, entries, badges) in **PostgreSQL**.
-  * **Health Check**: Provides a `/health` endpoint to monitor the status of database and MinIO connectivity.
-  * **Secure Configuration**: Loads sensitive credentials (database password, MinIO keys, JWT secret) from Docker secrets.
-  * **Containerized Deployment**: Designed for easy deployment with Docker, including an `init_db.py` script for automated database schema setup.
+If a write fails or its outcome is uncertain, the error contract distinguishes an unconfirmed save. The diary should be reconciled before a retry. A general client-provided idempotency key is not established by the supplied food-entry contract.
 
------
+## 4. Personalised meal intelligence
 
-## 3\. Technology Stack
+Meal suggestions are generated from account context rather than a static list of common meals. The recommendation implementation combines:
 
-  * **Python 3.11**: Primary programming language.
-  * **Flask**: Lightweight web framework for building APIs.
-  * **Gunicorn**: WSGI HTTP server for running the Flask application in production.
-  * **PostgreSQL**: Relational database for persistent structured data.
-      * `psycopg2`: PostgreSQL adapter for Python.
-  * **MinIO**: High-performance, S3 compatible object storage for images.
-      * `minio`: Python client for MinIO.
-  * **`PyJWT`**: For JSON Web Token (JWT) verification.
-  * **`requests`**: For making HTTP requests to other microservices (e.g., Auth Service) and to the AI provider used for meal suggestions.
-  * **AI/LLM Provider**: A commercial large language model API, used by `/food-suggestions` to generate personalized meal ideas (kept vendor-neutral in this document, consistent with the Image Service).
-  * **`Pillow (PIL)`**: (Though not directly used in `app.py` for image processing here, its presence suggests potential future use or a dependency of `minio` in some setups, but actual image processing is handled by Image Service).
-  * **Docker**: For containerization and deployment.
+- The user's nutrition goals and dietary preferences.
+- The meal type: breakfast, lunch, dinner or snack.
+- Onboarding context such as fitness goal and activity level.
+- Up to 50 recent food entries within a 30-day window, used for cuisine detection.
+- A recent-meal context to encourage variety and avoid repeated ideas.
+- The applicable allergy policy and supported delivery mode.
+- Locale context, subject to the supported language of the screening implementation.
 
------
+Cuisine preferences are inferred from recorded food history using a cuisine keyword dictionary. A confidence signal influences prompt guidance. This infers food preferences, not a user's ethnicity or nationality.
 
-## 4\. Getting Started
+### Recommendation flow
 
-These instructions will guide you through setting up and running the User Service.
+```mermaid
+flowchart TD
+    START["Authenticated request"] --> P["Read profile, allergy status and consent"]
+    P --> POLICY{"Recipe policy"}
+    POLICY -- "Invalid / unavailable" --> ERR["Specific error response"]
+    POLICY -- "Reviewed" --> REV["Select from eligible reviewed release"]
+    POLICY -- "General or screened" --> CACHE{"Valid contextual cache?"}
+    CACHE -- "Yes" --> CHECK["Recheck current preference context"]
+    CACHE -- "No" --> GEN["Generate candidates using meal and cuisine context"]
+    GEN --> MODE{"Screened mode?"}
+    MODE -- "No" --> GENERAL["Apply applicable general-mode policy"]
+    MODE -- "Yes" --> SCREEN["Validate schema and screen candidates"]
+    SCREEN --> REFILL{"Fewer than target and budget remains?"}
+    REFILL -- "Yes" --> SECOND["One smaller refill, screen and deduplicate"]
+    REFILL -- "No" --> ACCEPT["Retain accepted candidates"]
+    SECOND --> ACCEPT
+    ACCEPT --> HAS{"Any accepted?"}
+    HAS -- "No" --> ERR
+    HAS -- "Yes" --> NUTRITION["Optional USDA enrichment"]
+    GENERAL --> NUTRITION
+    NUTRITION --> CHECK
+    CHECK --> RESULT["Return result; cache eligible generated batch"]
+    REV --> RESULT
+```
 
-### 4.1. Prerequisites
+### Structured candidate generation and independent screening
 
-  * Python 3.11+
-  * `pip`
-  * Docker and Docker Compose (recommended for local development)
-  * PostgreSQL instance (local or remote)
-  * MinIO instance (local or remote)
-  * Auth Service (running and accessible if you want to test full authentication and user syncing)
+For screened recommendations, the model is asked for explicit ingredients, quantities, units, preparation instructions, servings and estimated nutrients. Compatible model configurations support a strict structured-output schema; local validation remains necessary even when a schema is used.
 
-### 4.2. Local Setup (without Docker - for development purposes)
+Model-supplied ingredient items carry a name, a positive numeric amount and a supported unit (`g` or `ml`). The service normalises valid entries to the recipe response format. It rejects malformed candidates, rather than removing invalid ingredients, silently substituting ingredients or inventing missing amounts.
 
-Running the User Service directly without Docker is possible for development but requires manual setup of environment variables and creating dummy secret files.
+Screening checks the recipe against recognised declared-allergen aliases and detects ambiguity, such as vague seasoning mixtures, unspecified oils or ingredients whose composition cannot be determined from the text. Explicit single-source ingredient names can reduce needless ambiguity rejections, but do not bypass conflict checking.
 
-1.  **Clone the repository:**
+The screening baseline uses English recipe text. Screened output is labelled as such; multilingual allergy-term coverage should not be assumed.
 
-    ```bash
-    git clone https://github.com/Oladapo01/FoodTrackerApp.git/user-service
-    cd user-service
-    ```
+### Bounded variety improvement — 30 December
 
-2.  **Create a virtual environment and activate it:**
+The variety refinement separates **candidate count** from **accepted recommendation count**.
 
-    ```bash
-    python3.11 -m venv venv
-    source venv/bin/activate
-    ```
+| Setting | Supplied implementation |
+| --- | --- |
+| Initial screened candidates | Up to 8 |
+| Target for scheduled recommendations | 3 distinct accepted ideas |
+| Maximum delivered | 5 screened ideas |
+| Additional generation | At most one refill of up to 4 candidates, only when needed and sufficient time remains |
+| Deduplication | Exact normalised recipe names and IDs across accepted batches |
+| Empty result | Explicit no-match error; never pad with rejected candidates |
 
-3.  **Install dependencies:**
-
-    ```bash
-    pip install -r requirements.txt
-    ```
-
-4.  **Set up environment variables and secrets:**
-
-    For local development **without Docker**, you'll need to manually manage environment variables and potentially create dummy secret files to match how `app.py` expects to read them from `/run/secrets/`.
-
-    Create a `.env` file in the root of the project (for local development convenience, **do not commit this file to Git**):
-
-    ```
-    POSTGRES_HOST=localhost
-    POSTGRES_PORT=5432
-    POSTGRES_DB=userdb
-    POSTGRES_USER=postgres
-    # POSTGRES_PASSWORD=your_db_password # Use a secrets file in production
-
-    MINIO_HOST=localhost
-    MINIO_PORT=9000
-    # MINIO_ACCESS_KEY=your_minio_access_key # Use a secrets file in production
-    # MINIO_SECRET_KEY=your_minio_secret_key # Use a secrets file in production
-
-    # AUTH_SERVICE_URL=http://localhost:8081 # Points to your local Auth Service
-
-    # These would typically be managed via Docker secrets or Kubernetes secrets.
-    # For local testing without Docker, you'd need to create them as local files.
-    # Example:
-    # mkdir -p /run/secrets # Create this directory
-    # echo "your_strong_db_password" > /run/secrets/db_password
-    # echo "your_minio_access_key" > /run/secrets/minio_access_key
-    # echo "your_minio_secret_key" > /run/secrets/minio_secret_key
-    # echo "your_super_secret_jwt_key" > /run/secrets/jwt_secret
-    ```
-
-    **Important Note on Secrets:** In production, sensitive values like database passwords, MinIO keys, and JWT secrets **must** be managed using secure mechanisms like Docker Secrets (as implemented in the `Dockerfile` and `app.py`) or Kubernetes Secrets. **Never** hardcode secrets or expose them directly in `.env` files that are committed to version control.
-
-5.  **Initialize the database schema:**
-
-    ```bash
-    python init_db.py
-    ```
-
-    Ensure your PostgreSQL instance is running and accessible before running this.
-
-6.  **Run the application:**
-
-    ```bash
-    gunicorn --bind 0.0.0.0:8082 --workers 1 --threads 2 app:app
-    ```
-
-    (You might use `flask run` directly for simpler development, but Gunicorn is closer to the production setup).
-
-### 4.4. Docker Deployment
-
-The `Dockerfile` provides a production-ready image for the User Service. It installs necessary system dependencies (`libpq-dev`), Python packages, sets up a non-root user, and defines the startup command, which first runs the database initialization script.
-
-1.  **Build the Docker image:**
-
-    ```bash
-    docker build -t your-repo/user-service:latest .
-    ```
-
-    Replace `your-repo/user-service` with your desired image name.
-
-2.  **Run the Docker container (example with Docker Compose):**
-
-    It's highly recommended to use **Docker Compose** for local development and orchestration with other services (API Gateway, PostgreSQL, MinIO, Auth Service). A `docker-compose.yml` snippet for the User Service would look like this:
-
-    ```yaml
-    version: '3.8'
-    services:
-      user-service:
-        build:
-          context: ./user-service # Assuming user-service is a sub-directory
-          dockerfile: Dockerfile
-        ports:
-          - "8082:8082" # Exposed internally, API Gateway handles external access
-        environment:
-          POSTGRES_HOST: postgres
-          POSTGRES_PORT: 5432
-          POSTGRES_DB: userdb
-          POSTGRES_USER: postgres
-          MINIO_HOST: minio
-          MINIO_PORT: 9000
-          AUTH_SERVICE_URL: http://auth-service:8081 # Name of Auth service in compose network
-        secrets:
-          - db_password
-          - minio_access_key
-          - minio_secret_key
-          - jwt_secret
-        depends_on:
-          postgres:
-            condition: service_healthy
-          minio:
-            condition: service_healthy
-          auth-service: # For user syncing and password/account deletion forwarding
-            condition: service_healthy
-        healthcheck:
-          test: ["CMD", "curl", "-f", "http://localhost:8082/health"]
-          interval: 30s
-          timeout: 10s
-          retries: 5
-          start_period: 30s # Allow time for init_db.py to run and MinIO bucket creation
-      postgres:
-        image: postgres:13
-        environment:
-          POSTGRES_DB: userdb
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD_FILE: /run/secrets/db_password
-        secrets:
-          - db_password
-        volumes:
-          - user_db_data:/var/lib/postgresql/data
-        healthcheck:
-          test: ["CMD-SHELL", "pg_isready -U postgres -d userdb"]
-          interval: 10s
-          timeout: 5s
-          retries: 5
-      minio:
-        image: minio/minio
-        command: server /data --console-address ":9001"
-        environment:
-          MINIO_ROOT_USER_FILE: /run/secrets/minio_access_key
-          MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_secret_key
-        secrets:
-          - minio_access_key
-          - minio_secret_key
-        healthcheck:
-          test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"] # Or custom MinIO API check
-          interval: 10s
-          timeout: 5s
-          retries: 5
-      auth-service:
-        # ... auth-service configuration here
-    secrets:
-      db_password:
-        file: ./secrets/db_password.txt
-      minio_access_key:
-        file: ./secrets/minio_access_key.txt
-      minio_secret_key:
-        file: ./secrets/minio_secret_key.txt
-      jwt_secret:
-        file: ./secrets/jwt_secret.txt
-    volumes:
-      user_db_data:
-    ```
-
-    To run this `docker-compose.yml`:
-
-    1.  Create a `secrets` directory in your root project folder.
-    2.  Inside `secrets`, create `db_password.txt`, `minio_access_key.txt`, `minio_secret_key.txt`, and `jwt_secret.txt` and fill them with strong, random passwords/secrets.
-    3.  From the directory containing your `docker-compose.yml`, run:
-        ```bash
-        docker compose up --build
-        ```
-
-### 4.5. `init_db.py` Explained
-
-The `init_db.py` script is executed as part of the container's startup command (`CMD python init_db.py && ...`). Its responsibilities include:
-
-  * **Waiting for PostgreSQL**: It includes a robust retry mechanism (`wait_for_postgres`) to ensure the PostgreSQL database is fully ready and accessible before attempting to connect and initialize the schema. This is crucial in containerized environments.
-  * **Database Schema Creation**: It checks for and creates all necessary tables and indexes for the User Service if they don't already exist. This ensures that the database is correctly set up on the first run of the service.
-  * **MinIO Bucket Initialization (from `app.py`)**: The `app.py`'s `init_app` function (called at global scope) ensures that the necessary MinIO buckets (`profile-pictures`, `food-images`) are created if they don't already exist when the application starts.
-
------
-
-## 5\. API Endpoints
-
-The User Service exposes the following RESTful API endpoints:
-
-### 5.1. User Profile and Onboarding
-
-#### `GET /profile`
-
-  * **Description**: Retrieves the comprehensive profile of the authenticated user, including personal data, preferences, onboarding data, general stats (total entries, calories, tracking days), and earned badges.
-  * **Authorization**: Requires a valid **Access Token** in the `Authorization: Bearer <token>` header.
-  * **Response (200 OK)**:
-    ```json
-    {
-      "userId": "uuid-of-user",
-      "name": "User Name",
-      "email": "user@example.com",
-      "preferences": {
-        "dietaryRestrictions": ["Vegetarian", "Gluten-Free"],
-        "nutritionGoals": { "calories": 2000, "protein": 100, "carbs": 250, "fat": 70 },
-        "notifications": true
-      },
-      "onboardingData": {
-        "age": 30,
-        "gender": "female",
-        "height": 165,
-        "currentWeight": 60,
-        "targetWeight": 58,
-        "goal": "lose_weight",
-        "activityLevel": "moderately_active"
-      },
-      "stats": {
-        "totalEntries": 150,
-        "totalCalories": 250000,
-        "trackingDays": 60
-      },
-      "badges": [
-        { "id": "week_streak", "name": "Week Streak Champion", "description": "Logged food entries for 7 consecutive days", "earnedAt": "2024-06-01T10:00:00Z" }
-      ]
-    }
-    ```
-  * **Errors**: `401 Unauthorized`, `404 Not Found` (User not found after sync attempt), `500 Internal Server Error`.
-
-#### `PUT /profile`
-
-  * **Description**: Updates the authenticated user's name and/or preferences (dietary restrictions, nutrition goals, notification settings).
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Request Body**:
-    ```json
-    {
-      "name": "Updated User Name",
-      "preferences": {
-        "dietaryRestrictions": ["Vegan"],
-        "nutritionGoals": { "calories": 1800, "protein": 90, "carbs": 200, "fat": 60 },
-        "notifications": false
-      }
-    }
-    ```
-  * **Response (200 OK)**: Returns the updated basic user profile and preferences.
-  * **Errors**: `400 Bad Request` (no data provided, an unrecognized field in the body or in `preferences`, or a value that fails validation — see note below), `401 Unauthorized`, `500 Internal Server Error`.
-  * **Note**: Unknown top-level fields and unknown `preferences` fields are rejected rather than silently ignored. `nutritionGoals` submitted here is validated against the same bounds as `PUT /nutrition-goals` (see Section 7) — previously this endpoint wrote whatever was submitted straight to the database with no validation at all, so the range checks enforced on the dedicated goals endpoint could be bypassed entirely by going through `/profile` instead.
-
-#### `POST /onboarding`
-
-  * **Description**: Saves initial onboarding data for a user (age, gender, height, weight, fitness goal, activity level). Based on this data, it calculates initial daily nutrition goals (calories, protein, carbs, fat) and stores them in user preferences.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Request Body**:
-    ```json
-    {
-      "age": 30,
-      "gender": "male",
-      "height": 175,
-      "currentWeight": 70,
-      "targetWeight": 72,
-      "goal": "gain_weight",
-      "activityLevel": "moderately_active"
-    }
-    ```
-  * **Response (200 OK)**:
-    ```json
-    {
-      "message": "Onboarding data saved successfully",
-      "nutritionGoals": { "calories": 2500, "protein": 126, "carbs": 300, "fat": 70 }
-    }
-    ```
-  * **Errors**: `400 Bad Request` (Missing fields, invalid data for calculation), `401 Unauthorized`, `500 Internal Server Error`.
-
-### 5.2. Food Tracking
-
-#### `POST /food-entries`
-
-  * **Description**: Adds a new food entry for the authenticated user. Automatically checks and awards relevant badges (e.g., total entries, streaks).
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Request Body**:
-    ```json
-    {
-      "name": "Grilled Chicken Salad",
-      "calories": 350,
-      "mealType": "lunch",
-      "servingSize": "1 bowl",
-      "protein": 30,
-      "carbs": 20,
-      "fat": 15,
-      "notes": "With vinaigrette dressing"
-    }
-    ```
-  * **Response (201 Created)**:
-    ```json
-    {
-      "id": "uuid-of-entry",
-      "userId": "uuid-of-user",
-      "name": "Grilled Chicken Salad",
-      "calories": 350,
-      "mealType": "lunch",
-      "servingSize": "1 bowl",
-      "protein": 30,
-      "carbs": 20,
-      "fat": 15,
-      "notes": "With vinaigrette dressing",
-      "createdAt": "2024-07-11T10:30:00.000Z"
-    }
-    ```
-  * **Errors**: `400 Bad Request` (Missing required fields, or a value that fails type/range validation — e.g. a non-numeric `calories`, previously an unhandled case that surfaced as a 500), `401 Unauthorized`, `500 Internal Server Error`.
-
-  * **Description**: Retrieves food entries for the authenticated user. Supports filtering by specific date, date range, and meal type.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Query Parameters**:
-      * `date`: (Optional) `YYYY-MM-DD` or ISO format (`2025-05-28T23:00:00Z`) to get entries for a specific day.
-      * `startDate`: (Optional) `YYYY-MM-DD` or ISO format for the beginning of a date range.
-      * `endDate`: (Optional) `YYYY-MM-DD` or ISO format for the end of a date range.
-      * `mealType`: (Optional) e.g., `breakfast`, `lunch`, `dinner`, `snack`.
-  * **Response (200 OK)**:
-    ```json
-    [
-      {
-        "id": "uuid-of-entry-1",
-        "userId": "uuid-of-user",
-        "name": "Oatmeal",
-        "calories": 200,
-        "mealType": "breakfast",
-        "timestamp": "2024-07-10T08:00:00Z"
-      },
-      {
-        "id": "uuid-of-entry-2",
-        "userId": "uuid-of-user",
-        "name": "Chicken Sandwich",
-        "calories": 450,
-        "mealType": "lunch",
-        "timestamp": "2024-07-10T13:00:00Z"
-      }
-    ]
-    ```
-  * **Errors**: `400 Bad Request` (Invalid date format), `401 Unauthorized`, `500 Internal Server Error`.
-
-#### `DELETE /food-entries/<entry_id>`
-
-  * **Description**: Deletes a specific food entry for the authenticated user.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **URL Parameters**: `entry_id` (UUID of the food entry to delete).
-  * **Response (200 OK)**:
-    ```json
-    {
-      "message": "Food entry deleted successfully"
-    }
-    ```
-  * **Errors**: `401 Unauthorized`, `404 Not Found` (Entry not found or does not belong to user), `500 Internal Server Error`.
-
-### 5.3. Nutrition Summary and Goals
-
-#### `PUT /nutrition-goals`
-
-  * **Description**: Directly updates a user's daily nutrition goals (calories, protein, carbs, fat). This overrides any goals derived from onboarding data.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Request Body**:
-    ```json
-    {
-      "calories": 2200,
-      "protein": 110,
-      "carbs": 275,
-      "fat": 75
-    }
-    ```
-  * **Response (200 OK)**:
-    ```json
-    {
-      "message": "Nutrition goals updated successfully"
-    }
-    ```
-  * **Errors**: `400 Bad Request` (Missing fields, or a value outside the validated range — e.g. calories must fall within 800–4000, protein within 10–500), `401 Unauthorized`, `500 Internal Server Error`.
-  * **Note**: The bounds enforced here are defined once and shared with `PUT /profile`, which writes the same underlying column — see Section 5.1 for why that mattered.
-
-#### `GET /nutrition-summary`
-
-  * **Description**: Provides a daily nutrition summary for a specified date range, including consumed and target macros/calories.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Query Parameters**:
-      * `startDate`: `YYYY-MM-DD` or ISO format for the start of the summary period.
-      * `endDate`: `YYYY-MM-DD` or ISO format for the end of the summary period.
-  * **Response (200 OK)**: (Currently returns a single daily summary for the `startDate` provided, if `startDate` and `endDate` are the same day. For a range, it would typically be an array of daily summaries.)
-    ```json
-    [
-      {
-        "caloriesConsumed": 1800,
-        "caloriesBurned": 0,
-        "caloriesGoal": 2000,
-        "proteinConsumed": 85,
-        "proteinGoal": 100,
-        "carbsConsumed": 220,
-        "carbsGoal": 250,
-        "fatConsumed": 50,
-        "fatGoal": 70,
-        "date": "2024-07-10"
-      }
-    ]
-    ```
-  * **Errors**: `400 Bad Request` (Missing or invalid date parameters), `401 Unauthorized`, `500 Internal Server Error`.
-
-#### `GET /dashboard/summary`
-
-  * **Description**: Provides a real-time summary for the *current day*, including calories consumed, remaining, burned (mocked to 0), and consumed/target macros. This is tailored for a dashboard view.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Response (200 OK)**:
-    ```json
-    {
-      "caloriesConsumed": 1200,
-      "caloriesRemaining": 800,
-      "caloriesBurned": 0,
-      "targetCalories": 2000,
-      "proteinConsumed": 60,
-      "targetProtein": 100,
-      "carbsConsumed": 150,
-      "targetCarbs": 250,
-      "fatConsumed": 35,
-      "targetFat": 70,
-      "foodEntriesCount": 3
-    }
-    ```
-  * **Errors**: `401 Unauthorized`, `500 Internal Server Error`.
-
-### 5.4. AI Meal Suggestions
-
-#### `GET /food-suggestions`
-
-  * **Description**: Generates personalized food suggestions for a given meal type, combining the user's nutrition goals, dietary restrictions, and onboarding fitness profile (activity level, current/target weight) with a cuisine preference inferred from their own recent food-logging history — rather than a static or generic prompt.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Query Parameters**:
-      * `meal_type`: (Optional, default `lunch`) One of `breakfast`, `lunch`, `dinner`, `snack`.
-  * **Response (200 OK)**: A JSON array of suggestion objects, each with a name, description, macros (calories/protein/carbs/fat), preparation time, ingredient list, a short explanation of why it fits the user, and step-by-step cooking instructions.
-  * **Errors**: `401 Unauthorized`, `500 Internal Server Error`. On an AI-provider failure, the endpoint deliberately returns `200` with an **empty array** rather than a `500` — a fetch failure degrades to "no suggestions right now" on the client rather than an error state, since this endpoint is a value-add on top of core logging functionality, not something logging itself depends on.
-  * **How the personalization works**:
-      * **Cuisine detection**: The user's last 50 food entries (within 30 days) are matched against a keyword dictionary covering roughly 90 cuisines across Africa, the Middle East, South/East/Southeast Asia, Europe, the Americas, and Oceania, producing a primary cuisine, up to three secondary cuisines, and a confidence score based on how concentrated the user's history is in one cuisine. A low-confidence result (a genuinely varied eater) is treated differently from a high-confidence one — see below.
-      * **Confidence-scaled authenticity**: At high confidence (>0.7), the prompt instructs the model to suggest only authentic dishes from the detected cuisine; at moderate confidence, a mix of traditional and fusion; at low confidence, broader international variety. This avoids the failure mode of assuming a preference from thin evidence.
-      * **Repetition avoidance**: The same recent-meals list used for cuisine detection is also passed to the model with an explicit instruction not to repeat those dishes.
-      * **Meal-type and calorie awareness**: Separate guidance blocks constrain typical calorie range and preparation-time expectations per meal type (e.g. a lighter, faster-prep breakfast vs. a fuller, more involved dinner), and the model is instructed to keep returned macros consistent with typical portions for that meal type.
-      * **Recipe depth by dish complexity**: Rather than a flat instruction-length target, the prompt encodes minimum step counts and specific technique requirements per dish and cuisine (for example, a minimum step count and technique checklist for Nigerian egusi soup, jollof rice, or Indian biryani) so a genuinely multi-stage traditional dish doesn't get flattened into a generic 3-step recipe.
-      * **Structured output**: The model is required to return a specific JSON shape; the response is parsed defensively (tolerating a markdown-fenced code block around the JSON, and both a bare array and an object wrapping the array) before being returned to the client.
-
-### 5.5. Account Actions (Forwarded to Auth Service)
-
-These endpoints primarily act as proxies, forwarding requests to the Auth Service to centralize user authentication and account deletion logic.
-
-#### `PUT /change-password`
-
-  * **Description**: Forwards the password change request to the Auth Service.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Request Body**: `{"currentPassword": "...", "newPassword": "..."}`
-  * **Response**: Proxies response from Auth Service.
-  * **Errors**: `401 Unauthorized`, `400 Bad Request` (Auth Service errors), `503 Service Unavailable` (Auth Service unreachable), `500 Internal Server Error`.
-
-#### `DELETE /account`
-
-  * **Description**: Forwards the account deletion request to the Auth Service. If Auth Service confirms deletion, it also deletes the user's data from the User Service's database.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Request Body**: `{"password": "...", "confirmationText": "delete my account"}`
-  * **Response**: Proxies response from Auth Service if deletion fails there, otherwise `200 OK` from User Service.
-  * **Errors**: `401 Unauthorized`, `400 Bad Request` (Auth Service errors), `503 Service Unavailable` (Auth Service unreachable), `500 Internal Server Error`.
-
-#### `POST /logout`
-
-  * **Description**: Forwards the logout request to the Auth Service to blacklist the token.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Request Body**: `{}`
-  * **Response (200 OK)**: Always returns success to the client, even if Auth Service call fails, to ensure client-side logout.
-  * **Errors**: `401 Unauthorized`, `500 Internal Server Error` (backend error, but client still gets success).
-
-### 5.6. MinIO Image Serving
-
-#### `GET /images/<bucket>/<filename>`
-
-  * **Description**: Serves image files directly from specified MinIO buckets. **Note**: In a production environment, it's often more efficient to serve static files directly from a dedicated CDN or object storage proxy (like Nginx) rather than routing through the application. This endpoint is primarily for simple development or scenarios where application-level access control for images is strictly required.
-  * **URL Parameters**:
-      * `bucket`: The MinIO bucket name (e.g., `profile-pictures`, `food-images`).
-      * `filename`: The name of the image file.
-  * **Response (200 OK)**: Image file with appropriate `Content-Type`.
-  * **Errors**: `404 Not Found` (Image or bucket not found), `500 Internal Server Error`.
-
-### 5.7. Health Check
-
-#### `GET /health`
-
-  * **Description**: Endpoint for readiness and liveness probes. Reports the connectivity status of PostgreSQL and MinIO.
-  * **Response (200 OK or 503 Service Unavailable)**:
-    ```json
-    {
-      "status": "healthy", // or "unhealthy"
-      "service": "user-service",
-      "checks": {
-        "database": "connected", // or "disconnected"
-        "minio": "connected"     // or "disconnected", "error: ..."
-      }
-    }
-    ```
-
------
-
-## 6\. Database Schema
-
-The `init_db.py` script ensures the following tables are created and managed by the User Service in PostgreSQL:
-
-  * **`users`**: Core user data.
-      * `id` (`VARCHAR(36) PRIMARY KEY`) - Synced from Auth Service.
-      * `email` (`VARCHAR(255) UNIQUE NOT NULL`) - Synced from Auth Service.
-      * `name` (`VARCHAR(255)`) - Synced from Auth Service.
-      * `created_at` (`TIMESTAMP WITH TIME ZONE NOT NULL`)
-  * **`user_preferences`**: User-specific settings and calculated goals.
-      * `user_id` (`VARCHAR(36) PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE`)
-      * `dietary_restrictions` (`TEXT[]`) - Array of strings (e.g., 'Vegetarian', 'Vegan').
-      * `nutrition_goals` (`JSONB`) - JSON object (e.g., `{"calories": 2000, "protein": 100}`).
-      * `notifications_enabled` (`BOOLEAN DEFAULT TRUE`)
-      * `created_at` (`TIMESTAMP WITH TIME ZONE NOT NULL`)
-      * `updated_at` (`TIMESTAMP WITH TIME ZONE`)
-  * **`user_onboarding_data`**: Initial health and fitness data for goal calculation.
-      * `user_id` (`VARCHAR(36) PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE`)
-      * `age` (`INTEGER`)
-      * `gender` (`VARCHAR(20)`)
-      * `height_cm` (`DECIMAL(5, 2)`)
-      * `current_weight_kg` (`DECIMAL(5, 2)`)
-      * `target_weight_kg` (`DECIMAL(5, 2)`)
-      * `fitness_goal` (`VARCHAR(50)`) - e.g., 'lose\_weight', 'maintain\_weight', 'gain\_weight'
-      * `activity_level` (`VARCHAR(50)`) - e.g., 'sedentary', 'lightly\_active'
-      * `created_at` (`TIMESTAMP WITH TIME ZONE NOT NULL`)
-      * `updated_at` (`TIMESTAMP WITH TIME ZONE`)
-  * **`food_entries`**: Records of individual food items consumed.
-      * `id` (`VARCHAR(36) PRIMARY KEY`)
-      * `user_id` (`VARCHAR(36) REFERENCES users(id) ON DELETE CASCADE`)
-      * `name` (`VARCHAR(255) NOT NULL`)
-      * `calories` (`DECIMAL(10, 2) NOT NULL`)
-      * `meal_type` (`VARCHAR(50) NOT NULL`) - e.g., 'breakfast', 'lunch', 'dinner', 'snack'
-      * `serving_size` (`VARCHAR(255)`)
-      * `protein` (`DECIMAL(10, 2)`)
-      * `carbs` (`DECIMAL(10, 2)`)
-      * `fat` (`DECIMAL(10, 2)`)
-      * `notes` (`TEXT`)
-      * `created_at` (`TIMESTAMP WITH TIME ZONE NOT NULL`)
-  * **`user_badges`**: Records earned achievements.
-      * `id` (`SERIAL PRIMARY KEY`)
-      * `user_id` (`VARCHAR(36) REFERENCES users(id) ON DELETE CASCADE`)
-      * `badge_id` (`VARCHAR(255) NOT NULL`) - Unique identifier for the badge (e.g., 'week\_streak', 'first\_10\_entries')
-      * `badge_name` (`VARCHAR(255) NOT NULL`)
-      * `badge_description` (`TEXT`)
-      * `earned_at` (`TIMESTAMP WITH TIME ZONE NOT NULL`)
-      * `UNIQUE(user_id, badge_id)` - Ensures a user can earn each badge only once.
-
------
-
-## 7\. Security Considerations
-
-  * **Secrets Management**: `DB_PASSWORD`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, and `JWT_SECRET` are securely loaded from Docker secrets, preventing hardcoding.
-  * **Non-Root User**: The application runs as a non-root `appuser` within the container, adhering to container security best practices.
-  * **JWT Protection**: All core API endpoints are protected by JWT verification (`token_required` decorator), ensuring that only authenticated users can access and modify their data.
-      * The `token_required` decorator also handles **user synchronization**, querying the Auth Service if a user's basic profile isn't found in the User Service's local `users` table. This provides resilience and ensures eventual consistency for basic user data.
-  * **Resolved: Nutrition Goal Validation Bypass**: `PUT /nutrition-goals` enforces range checks on submitted values (calories 800–4000, protein 10–500, and similarly for carbs/fat). `PUT /profile` writes the same underlying `nutrition_goals` column but originally applied no validation at all — it serialized whatever was submitted directly into the database. This meant the bounds enforced on the dedicated endpoint could be bypassed entirely by submitting the same data through `/profile` instead, including values outside any sane range or an arbitrarily large nested payload. Fixed by extracting the bounds into a single shared definition used by both endpoints, so they can't drift apart again.
-  * **Field Whitelisting on Profile Updates**: `PUT /profile` now rejects unrecognized top-level fields and unrecognized `preferences` fields with a `400` rather than silently ignoring them. An audit at the time confirmed this was not an active privilege-escalation path — no privileged column (e.g. an admin flag or subscription state) was ever settable through this endpoint, and `user_id` is always taken from the verified token rather than the request body — but the whitelist means a future column added to the underlying table isn't automatically mass-assignable by any authenticated client.
-  * **Input Validation**: Shared validation helpers (raising a consistent `ValidationError` mapped to `400`) are applied to `PUT /profile`, `PUT /nutrition-goals`, and `POST /food-entries`. Concretely, this closed cases where a non-numeric value for a numeric field (e.g. `calories: "abc"`) previously threw an unhandled exception and surfaced as a `500` rather than a client error, where a range comparison against a string raised a `TypeError` for the same reason, where free-text fields had no length cap, and where a boolean value could pass a naive numeric check (`True == 1`) — the boolean case is now explicitly excluded.
-  * **Verified: Parameterized Queries**: The dynamic `UPDATE` statement used for partial profile updates was audited specifically for SQL injection risk, since it assembles its column list dynamically. It builds that list from a fixed set of hardcoded column-name literals (never from client input) and passes every value through parameterized placeholders — confirmed clean, no user-controlled data reaches the query string.
-  * **Inter-Service Authentication**: When forwarding requests to the Auth Service (`/change-password`, `/account`, `/logout`), the User Service re-uses the original client's JWT token in the `Authorization` header. This ensures the Auth Service still authenticates the *client*, not just the User Service itself.
-  * **Object Storage Security**: MinIO access keys are used to control access to buckets. In production, MinIO should be configured with secure connections (HTTPS/TLS, `secure=True` in `minio_client`).
-  * **Data Isolation**: Data is partitioned by `user_id` in all relevant tables, ensuring that users can only access their own data. The `ON DELETE CASCADE` on foreign keys (e.g., from `users` to `user_preferences`, `food_entries`) ensures that when a user account is deleted, all associated data in the User Service is also removed.
-
------
-
-## 8\. Project Structure
-
-  * **`app.py`**: The main Flask application file, containing:
-      * Flask app initialization and CORS.
-      * Loading of environment variables and secrets.
-      * Database connection (`get_db_connection`).
-      * MinIO client setup and bucket initialization.
-      * `token_required` decorator for JWT validation and user synchronization.
-      * Helper functions for parsing dates, getting user info from Auth Service.
-      * Core API endpoints for user profile, food entries, nutrition goals, dashboard summary, and onboarding.
-      * Forwarding logic for password change, account deletion, and logout to Auth Service.
-      * Badge awarding logic within `add_food_entry`.
-      * Nutrition calculation logic (`calculate_calories`, `calculate_macros`).
-      * MinIO image serving endpoint.
-      * `/health` endpoint.
-  * **`init_db.py`**: A standalone script for:
-      * Waiting for PostgreSQL to be available.
-      * Creating all necessary database tables and indexes for the User Service.
-  * **`Dockerfile`**: Defines the Docker image for the User Service.
-  * **`requirements.txt`**: Lists all Python dependencies.
-  * **`secrets/`**: (Conceptual directory for Docker Compose) Contains sensitive files mounted as Docker secrets.
-
------
-
-## 9\. Monitoring and Troubleshooting
-
-  * **Logs**: The service logs informational messages and errors to standard output/error. Integrate with a centralized logging solution for analysis.
-      * Look for `Database connection error` if PostgreSQL is unreachable.
-      * Check for `MinIO connection error` or `Error ensuring bucket exists` for object storage issues.
-      * Monitor `User not found in user-service DB, attempting to sync from auth-service` and related messages to track user synchronization.
-      * Look for `Error calling auth service` messages for issues with inter-service communication.
-      * Examine `Error adding food entry`, `Error retrieving food entries`, etc., for API-specific problems.
-      * `Error saving onboarding data` or `Invalid data for calorie calculation` point to client input issues.
-  * **Health Check (`/health`)**: Use this endpoint from your orchestrator to monitor the liveness and readiness of the User Service instances. It checks PostgreSQL and MinIO connectivity.
-  * **PostgreSQL Monitoring**: Monitor your database's connections, query performance, and disk usage. Pay attention to queries on `food_entries` for potential indexing needs if performance degrades over time with many entries.
-  * **MinIO Monitoring**: Monitor MinIO's health, disk usage, and access logs. Ensure buckets are created and accessible.
-  * **Network Connectivity**: Verify network connectivity between the User Service container and PostgreSQL, MinIO, and the Auth Service.
-  * **Gunicorn Workers**: Monitor Gunicorn worker processes. Adjust `workers` and `threads` based on load and available resources to prevent performance bottlenecks.
-
------
-
-## 10\. Production Hardening & Incident History
-
-The items below are resolved production issues, kept here as a record of the reasoning behind current behavior rather than as a changelog of code diffs.
-
-  * **Nutrition Goal Validation Bypass**: `PUT /nutrition-goals` and `PUT /profile` both write the same `nutrition_goals` column, but only the former validated its input (calorie/macro range checks). The latter serialized whatever was submitted directly into the database with no checks at all, so the range enforcement on the dedicated endpoint was not actually enforced — any client could bypass it by using `/profile` instead. Fixed by defining the bounds once and sharing them between both write paths, removing the possibility of the two drifting apart again.
-  * **Unvalidated Numeric Input**: Several endpoints performed direct type coercion or comparison on client-supplied values (e.g. `int(data.get('calories'))`, then a range comparison against that result) with no guard against non-numeric input. A non-numeric value raised an unhandled exception that surfaced as a generic `500` rather than a client-facing `400`. Replaced with shared validation helpers that raise a consistent, mapped error instead.
-  * **Parameterized Query Verification**: The service's one dynamically-assembled SQL statement (a partial-update `UPDATE` with a variable column list) was specifically audited for injection risk, since dynamic SQL assembly is a common source of it. Confirmed clean — the column list is built from fixed literals, not client input, and every value is parameterized — recorded here as a verified finding rather than left as an open question in a security checklist.
-
------
-
-*Created: July 4, 2025*
-*Last Updated: August 27, 2026 — added `GET /food-suggestions` (AI-powered, cuisine- and calorie-aware meal suggestions), consumed by the Android client's `MealsScreen`.*
+The prompt encourages specific ingredients and different suitable preparation methods. When the first batch is too small, the refill uses the same local validation and screening mechanism. If the refill fails, retains fewer results or is skipped for time budget, original accepted ideas remain available. Ingredient search uses its own single-generation flow rather than the scheduled-meal refill.
+
+The supplied implementation uses a bounded generation budget to decide whether to start a refill; provider/network timeouts are not a strict end-to-end wall-clock guarantee. No minimum accepted recommendation count is promised.
+
+## 5. Allergy preferences and recipe policy
+
+### Declaration and consent
+
+The `user_food_allergies` table records the account's declaration separately from the general dietary-preferences record.
+
+| Status | Meaning in the application |
+| --- | --- |
+| `declared` | One or more recorded allergen names, with explicit consent required |
+| `none` | User reports no known allergies; explicit consent is required to save this status |
+| `unsure` | User is unsure; the record does not represent a verified absence of allergies |
+| `skipped` | Declaration not supplied; no consent recorded |
+
+The API normalises and deduplicates declaration names, validates payload type, bounds the list and individual string lengths, and records update and consent timestamps. The declaration model is not equivalent to an assessment of food safety.
+
+### Registry and user-specific allergies
+
+The initial `meal_catalog.allergen_registry` uses the 14 declaration categories from the [UK government reference](https://www.gov.uk/food-allergies/information-businesses-provide). It is tagged with jurisdiction `GB` and is explicitly non-exhaustive. User-specific declarations are not limited to these categories.
+
+A recorded preference may be valid even if the screening dictionary cannot reliably interpret it. The service separates recording of allergies from eligibility to receive screened ideas. Unsupported declarations cause a specific policy outcome rather than being silently ignored.
+
+### Distinct delivery modes
+
+| Mode | Basis | Output semantics |
+| --- | --- | --- |
+| General | The current allergy-record policy permits general recommendations | Informational AI ideas; no verified allergy safety |
+| Screened | Declared allergies, valid consent/context, supported terminology and compatible client capability; screened delivery enabled | Generated ideas that pass preliminary independent lexical and ambiguity screening |
+| Reviewed | Reviewed delivery policy and eligible records from an active, valid reviewed release | Evidence-linked reviewed recipes, subject to their assessment and preparation scope |
+
+The server first validates the stored allergy record. For a valid declared-allergy account, screened delivery is separately feature-gated and capability-negotiated; otherwise the reviewed route is evaluated. An absent or invalid catalogue, unsupported declaration, changed preferences or insufficient matching results produces its appropriate error. A client capability header is not a substitute for account authentication, nor a mechanism to override policy.
+
+Eligibility returns the delivery decision and opaque revision information, not the underlying allergy list. The dedicated preferences endpoint is the place to read the account's declaration. The catalogue endpoint supplies reference categories without claiming comprehensive global coverage.
+
+### Screening is not verification
+
+`ALLERGY_SCREENED_UNVERIFIED` is the explicit assessment reason associated with preliminary screened AI ideas. These ideas have **not** been verified for ingredient composition, actual packaging, supplier processing or cross-contact. A dictionary match and an AI prompt cannot establish absence of an allergen. Users must check actual ingredients, labels and preparation.
+
+The service includes a separate reviewed-recipe catalogue with evidence, assessments, release revisions and revocation state, but the USDA import does not populate or approve reviewed recipes. Publication requires a separate authorised evidence-review workflow and a valid active release.
+
+## 6. USDA FoodData Central and data provenance
+
+The USDA integration is a nutrition-reference layer, not a replacement for cultural meal generation and not an allergen-verification database. Its purpose is to reduce dependence on unconstrained nutritional estimates when reliable matching reference data is available.
+
+### Reference datasets
+
+The scheduled import supports Foundation Foods, SR Legacy and Survey (FNDDS). Branded products are not part of this bulk import. The reference archives are downloaded and parsed separately from the normal request cycle.
+
+The worker validates dataset structure, record identities, duplicates and nutrient completeness. A version is activated atomically per dataset after successful ingestion; a failed new import does not replace an existing active version. Previous versions remain available for provenance. Identical versions are not automatically re-imported or used to downgrade the active dataset.
+
+```mermaid
+flowchart LR
+    F["USDA archives"] --> JOB["Scheduled import"]
+    JOB --> VALID{"Validate dataset / record identities"}
+    VALID -- "Invalid" --> ERROR["Record failure; retain previous active version"]
+    VALID -- "Valid" --> DB[("Versioned food-reference records")]
+    DB --> ACTIVE["Active dataset version"]
+    ACTIVE --> LOOKUP["Read-only optional reference lookup"]
+    LOOKUP --> ENRICH["Recipe or image nutrition enrichment"]
+```
+
+### Dated import evidence
+
+The operator reported the following database results on 28 December 2026. These are historical import counts, not a live database query or a promise of total FDC coverage.
+
+| Dataset | Version | Records | Complete nutrition records |
+| --- | --- | ---: | ---: |
+| Foundation | 2026-10-29 | 424 | 364 |
+| SR Legacy | 2018-04 | 7,793 | 7,793 |
+| Survey | 2024-10-31 | 5,432 | 5,431 |
+| **Total** | | **13,649** | **13,588** |
+
+The same check reported 14 GB allergen registry entries and three active food-reference releases. The reviewed-recipe tables had no active reviewed release at that time. Food-reference completeness is not an allergy assessment.
+
+### Reference matching and enrichment
+
+When enabled and correctly configured, the nutrition lookup can use the local read-only catalogue before its existing Redis/API lookup. It prefers explicit mappings or unambiguous reference matches rather than arbitrarily selecting a loosely similar food. Missing or incomplete nutrients are not silently treated as zero. Survey records are retained for reference but were intentionally excluded from applying calorie totals in the supplied integration until food-form and portion semantics are verified.
+
+Applying reference-based nutrient estimates is independently configurable. Where matching or enrichment is unavailable, the appropriate original AI estimate remains labelled as an estimate. A reference match does not establish ingredient identity or nutritional precision for a prepared dish.
+
+Official dataset reference: [USDA FoodData Central downloads](https://fdc.nal.usda.gov/download-datasets/).
+
+## 7. Time-aware caching and concurrency
+
+Meal caching was added to avoid repeated AI generation when users return to Discover Meals or switch between their devices during the same meal period.
+
+| User-local time | Meal context | Closing boundary |
+| --- | --- | --- |
+| 05:00–10:59 | Breakfast | 11:00 |
+| 11:00–15:59 | Lunch | 16:00 |
+| 16:00–21:59 | Dinner | 22:00 |
+| 22:00–04:59 | Snack | 05:00 next morning |
+
+The client supplies an IANA time zone for this cache path. Upcoming meal preloading can use the next appropriate closing boundary. Redis expiry is computed from the absolute local boundary, rather than extended on every navigation or cache read. Older clients without a valid time zone use the existing uncached generation path.
+
+### Cache identity and invalidation
+
+The cache identity incorporates the account scope, meal period, time zone, delivery mode, allergy-policy revision, relevant preferences, language, model and generation configuration. Direct allergy lists and raw user identifiers are not stored in the cache key.
+
+- Current database eligibility is checked before using the cache and revalidated before delivery.
+- Changing relevant preferences, consent, policy revision or model context changes the eligible cache identity.
+- Logging an ordinary meal does not regenerate the current batch; updated food history informs later generation.
+- Screened output revisions prevent older, incompatible cached batches from reappearing after a contract change.
+- Failed or empty responses are not stored as successful recommendation batches.
+- The reviewed recipe path is catalogue-backed and is not served through this generated-batch cache.
+
+The server cache contains personalised results. It is private infrastructure; public HTTP caching of recipe and allergy decisions is disabled. A cache hit is not independent allergy verification.
+
+### Concurrent requests
+
+```mermaid
+sequenceDiagram
+    participant A as Client A
+    participant B as Client B
+    participant U as User Service workers
+    participant R as Redis
+    participant AI as AI provider
+    A->>U: Request meal batch
+    U->>R: Find cache entry
+    R-->>U: Miss
+    U->>R: Acquire generation lease
+    U->>AI: Generate candidates
+    B->>U: Same eligible meal context
+    U->>R: Wait for existing generation
+    AI-->>U: Candidate batch
+    U->>U: Screen and revalidate current preferences
+    U->>R: Publish eligible result (lease owner)
+    U-->>A: Accepted batch
+    R-->>U: Cached result
+    U-->>B: Same eligible batch
+```
+
+A bounded, single-flight Redis lease coordinates ordinary concurrent requests across Gunicorn workers. A request that cannot safely join or acquire an in-flight generation receives a retryable outcome rather than indiscriminately launching another AI call. If Redis is unavailable at the initial cache read, the supplied code can continue uncached; duplicate-generation reduction is not guaranteed in that failure mode.
+
+The clients keep additional local state. After a successful food-entry save they can remove the selected card from the displayed batch without requesting a new model result. Client navigation and local consumed-card state are separate concerns from server-side cache expiry.
+
+## 8. Analytics achievements and feedback
+
+### Nutrition analytics
+
+The current implementation exposes dedicated period-based endpoint families rather than only embedding statistics in a profile response:
+
+- Overview and calorie trend.
+- Macronutrient distribution.
+- Detailed analytics.
+- CSV and PDF exports through `AnalyticsExportService`.
+
+The analytics period options include `week`, `month`, `three_months` and `year`. The export request validates period and format, and the response includes the generated filename, content type and Base64-encoded content. Reports represent existing food-entry and summary records; inaccurate source entries can affect the results.
+
+### Engagement system
+
+Food entries update relevant daily summaries and engagement state. Separate endpoints expose badges, recent achievements, streaks, daily goals, weekly challenges and badge statistics. Goal completion and challenge claiming have their own write operations. These are backend operations, not merely static UI counters.
+
+### Feedback and device preferences
+
+The service exposes `/feedback/submit`, `/feedback/corrections` and `/feedback` for supported feedback interactions. The feedback-event table supports capturing information about model output and corrections. Capturing feedback does not itself mean that a model is retrained, automatically improved or clinically validated.
+
+Device-token and notification-preference endpoints support the clients' notification-related workflows. Notification provider delivery and platform permission behaviour depend on the corresponding deployed integrations.
+
+## 9. API reference
+
+### Request convention
+
+The routes below are service-local paths in the Flask application. Mobile requests use the gateway prefix `/user-service`, for example `GET /user-service/nutrition-summary`. Protected routes require a valid access token; service-internal operations have separate authorisation requirements.
+
+```http
+GET /user-service/food-suggestions?meal_type=lunch&timezone=Europe%2FLondon
+Authorization: Bearer <access-token>
+```
+
+Use the compatible mobile request contract for capability negotiation and localised messages. The authoritative schemas and error definitions belong to the actual service source and shared error catalogue.
+
+### Profile and account management
+
+| Method | Service-local path | Purpose |
+| --- | --- | --- |
+| GET | `/profile` | Read profile and supported preference data |
+| PUT | `/profile` | Update validated profile fields |
+| GET | `/onboarding/status` | Read onboarding completion state |
+| POST | `/onboarding` | Record onboarding information |
+| PUT | `/change-password` | Forward authorised password change |
+| DELETE | `/account` | Account deletion workflow |
+| POST | `/logout` | Account session logout workflow |
+
+### Food tracking and nutrition
+
+| Method | Service-local path | Purpose |
+| --- | --- | --- |
+| POST | `/food-entries` | Create a validated food entry |
+| GET | `/food-entries` | List entries, optionally using date/range and meal-type filters |
+| DELETE | `/food-entries/{entry_id}` | Delete an account-scoped entry |
+| PUT | `/nutrition-goals` | Update contextual nutrition goals |
+| GET | `/nutrition-summary` | Retrieve nutrition summary for a date range |
+| GET | `/dashboard/summary` | Retrieve dashboard summary |
+| GET | `/dashboard/goals` | Retrieve goal progress |
+
+Example request body for `POST /food-entries` (synthetic API example, not a verified nutrition calculation):
+
+```json
+{
+  "name": "Example meal",
+  "mealType": "lunch",
+  "servingSize": "1 serving",
+  "calories": 350,
+  "protein": 16,
+  "carbs": 44,
+  "fat": 12,
+  "notes": ""
+}
+```
+
+The create handler requires `name`, `calories` and meal type; it accepts the existing camelCase and snake_case aliases for meal type and serving size. A confirmed create returns HTTP **201** and the persisted entry ID. The entry list supports `date`, `startDate`, `endDate` and `mealType` query parameters.
+
+### Allergy preferences and discovery
+
+| Method | Service-local path | Purpose |
+| --- | --- | --- |
+| GET | `/food-allergies` | Read the current account's declaration |
+| PUT | `/food-allergies` | Validate and persist declaration and consent |
+| DELETE | `/food-allergies` | Delete stored declaration |
+| GET | `/food-allergies/catalogue` | Read the jurisdiction-tagged reference categories |
+| GET | `/food-allergies/recipe-eligibility` | Evaluate recommendation policy and return opaque revision context |
+| GET | `/food-suggestions` | Retrieve suggestions for the supplied meal type and time zone |
+| POST | `/food-suggestions/search` | Ingredient-based discovery under the applicable recommendation policy |
+
+Example declaration payload (a fictitious account preference):
+
+```json
+{
+  "allergy_status": "declared",
+  "allergens": ["peanuts"],
+  "consent_given": true
+}
+```
+
+The eligibility success payload contains `eligible`, `recipe_mode`, `cache_revision` and `preferences_revision`, plus screened notice fields when applicable. The catalogue includes `jurisdiction`, `exhaustive` and `allergens`. These fields describe capability and context, not a declaration that meals are safe.
+
+The ingredient-search endpoint accepts an array of ingredient strings or the supported legacy delimited string format. All inputs remain subject to validation and the applicable allergy policy. Search orchestration can use a separate authenticated internal endpoint; it is not a public API to invoke directly.
+
+### Analytics and engagement
+
+| Method | Service-local path | Purpose |
+| --- | --- | --- |
+| GET | `/analytics/overview` | Period overview |
+| GET | `/analytics/calorie-trend` | Calorie trends |
+| GET | `/analytics/macro-distribution` | Macro distribution |
+| GET | `/analytics/detailed` | Detailed analytics |
+| POST | `/analytics/export` | Generate CSV or PDF export |
+| GET | `/badges` | Badge definitions and account progress |
+| GET | `/achievements/recent` | Recent achievements |
+| GET | `/statistics/badges` | Badge statistics |
+| GET | `/streaks` | Streak information |
+| GET | `/challenges/weekly` | Weekly challenge state |
+| POST | `/goals/complete` | Goal completion action |
+| POST | `/challenges/claim` | Challenge claim action |
+
+Example export request: `{"format":"csv","period":"month"}`.
+
+### Feedback, settings and service support
+
+| Method | Service-local path | Purpose |
+| --- | --- | --- |
+| POST | `/feedback/submit` | Record feedback |
+| POST | `/feedback/corrections` | Retrieve supported correction information |
+| POST | `/feedback` | Supported feedback operation |
+| POST | `/device-token` | Register/update a device token |
+| DELETE | `/device-token` | Remove a device token |
+| GET | `/notification-preferences` | Read notification settings |
+| PATCH | `/notification-preferences` | Update notification settings |
+| GET | `/images/{bucket}/{filename}` | Supported object-storage image retrieval |
+| GET | `/health` | Service process health response |
+
+Administrative tools, internal recipe search and service-to-service usage tracking are intentionally not presented as mobile client endpoints. Metrics exposure is separately configured. See actual route decorators and access controls before exposing any service endpoint.
+
+## 10. Database schema and migrations
+
+### User-domain data
+
+| Record family | Role |
+| --- | --- |
+| `users`, `user_preferences`, `user_onboarding_data` | Account-linked profile and contextual inputs |
+| `food_entries`, `daily_nutrition_summaries` | Food diary and aggregates |
+| `user_food_allergies` | Declaration, consent and update revision |
+| Badge definitions, user badges, goals, streaks and challenge data | Engagement state |
+| `food_feedback_events`, correction options | Supported feedback capture |
+| Notification preferences and registered devices | Account-scoped delivery preferences |
+
+Exact column types and constraints are defined by the migrations and source, rather than duplicated as an independent schema in this README.
+
+### Catalogue separation
+
+| Schema/table family | Role |
+| --- | --- |
+| `meal_catalog.allergen_registry` | Jurisdiction-specific reference taxonomy |
+| `meal_catalog.food_reference_releases` | Dataset version, source URL, digest, import counts and metadata |
+| `meal_catalog.food_reference_records` | Versioned FDC IDs, descriptions and available nutrient data |
+| `meal_catalog.food_reference_active` | One active reference version per dataset |
+| Reviewed catalogue releases, recipes, ingredients, evidence, assessments, aliases, release events and revocations | Independently assessed recipe inventory and its publication lifecycle |
+| `meal_catalog_draft` | Draft discovery jobs, candidates and snapshots; not active reviewed recipes |
+
+Nutrition reference ingestion and reviewed recipe publication have separate permissions and purposes. Do not populate a reviewed release from bulk nutrition records as a substitute for actual review.
+
+### Migration history in supplied runner
+
+| Version | Purpose |
+| --- | --- |
+| v1 | Badges |
+| v2 | Locale |
+| v3 | Notifications |
+| v4 | User notifications |
+| v5 | Database modifications |
+| v6 | Date of birth |
+| v7 | Food allergy declaration records |
+| v8 | Reviewed recipe catalogue |
+| v9 | Reviewed recipe presentation |
+| v10 | Food-reference catalogue and jurisdiction registry |
+
+The migration runner records completed versions and uses an advisory lock to serialise cooperating migration processes. Initial database setup and migration application are distinct steps. Never rewrite migration history or run ad hoc production DDL solely to make a recipe eligibility request succeed.
+
+## 11. Configuration and deployment
+
+Use the complete User Service source project, not this documentation repository, for the actual runnable application. The production service uses a Docker image and a Gunicorn process independently deployed on Railway.
+
+### Local development
+
+1. Obtain the authorised application repository and select the `user-service` project.
+2. Provision isolated PostgreSQL, Redis and supporting dependencies.
+3. Create a Python environment and install the repository's dependency file.
+4. Configure authorised development credentials, network endpoints and intended feature settings.
+5. Initialise the database, run the migration runner and start the service.
+
+Example commands from the actual service directory:
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python init_db.py
+python run_migrations.py
+gunicorn --bind 127.0.0.1:8082 --workers 1 --threads 2 app:app
+```
+
+Run database setup only against the intended development database. Configure connection details and secrets through the environment or supported secret mounts first. Do not commit real credentials or use production databases for ordinary local testing.
+
+### Configuration groups
+
+| Setting | Purpose |
+| --- | --- |
+| `DATABASE_URL` or supported PostgreSQL connection settings | Serving database connection |
+| JWT, internal-service and object-storage credentials | Authenticated service access through authorised secret configuration |
+| `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_API_TIMEOUT` | AI provider configuration |
+| `REDIS_URL`, `MEAL_SUGGESTION_CACHE_ENABLED` | Private generation cache |
+| `AI_SCREENED_RECIPE_DELIVERY_ENABLED` | Explicit screened-idea rollout setting |
+| `REVIEWED_RECIPE_DELIVERY_ENABLED` | Reviewed recipe delivery rollout setting |
+| `USDA_FDC_ENABLED`, `USDA_FDC_API_KEY` | USDA reference integration |
+| `USDA_FDC_LOCAL_DATABASE_URL` | Optional read-only local reference access |
+| `USDA_FDC_MAPPING_FILE` | Optional exact reference mappings for API lookup |
+| `USDA_FDC_APPLY_ESTIMATES` | Controls application of eligible FDC-based nutritional estimates |
+| `METRICS_ENABLED`, `METRICS_PATH`, metrics access configuration | Observability |
+| `MEALS_DIAGNOSTICS_ENABLED` | Additional bounded meal-policy diagnostics |
+
+Variable names are documented for maintainers, not their values. Feature flags must match the intended product policy; an unset flag or inaccessible reference source should be diagnosed, not bypassed.
+
+### Web service lifecycle
+
+The supplied Docker startup configuration runs database initialisation and migrations before starting Gunicorn. Keep the ordinary HTTP serving process separate from one-off catalogue import or review commands. Use the intended private database, cache and service networking. Gunicorn worker/thread and connection-pool settings should be tuned together to avoid exceeding the available database capacity.
+
+### Scheduled catalogue worker
+
+The supplied worker configuration uses the same service source/Docker build with a separate scheduled start command:
+
+```bash
+python -m tools.catalogue_pipeline
+```
+
+The reported deployment schedule was daily at 03:00 UTC; confirm the actual Railway schedule in production. The job should terminate after work completes. It requires its separately restricted ingestion and audit database access, authorised USDA configuration and any supported reference-cache settings.
+
+The nutrition import worker must not have unrestricted reviewed-release publication privileges. A reviewed recipe requires an independently approved evidence manifest, validation and a separately authorised publish operation. The regular nutrition cron must never activate unreviewed recipes.
+
+Use `sql/check_food_reference.sql` to inspect imported dataset versions and record counts; confirm schema grants and active releases with the intended read-only audit role. Store secrets in Railway configuration, not in command-line snippets or public documentation.
+
+## 12. Security and privacy
+
+The supplied implementation uses several complementary mechanisms:
+
+- JWT-based access for protected account operations, account identity resolved from the authenticated request.
+- Shared input validation, allowlisted profile fields, type checks and parameterised SQL values.
+- Separate user declarations, explicit consent and bounded allergy input validation.
+- Independent policy checks and opaque revisions before delivering cached or newly generated suggestions.
+- Private Redis access, restricted catalogue ingestion/read roles and independently controlled reviewed publication.
+- Structured error responses instead of exposing raw exceptions to mobile users.
+- Configured service-to-service authorisation for internal operations and secret-managed provider credentials.
+- Account-scoped database queries and controlled account-deletion flows.
+
+Do not log access tokens, DSNs, API keys, raw allergy declarations, food histories or generated recipes as routine diagnostics. Apply appropriate retention and deletion controls to personalised caches, historical data and feedback. These mechanisms are not proof of a formal independent security or regulatory compliance assessment.
+
+## 13. Observability and troubleshooting
+
+### Structured error contract
+
+The error catalogue separates invalid input, missing prerequisites, unavailable dependencies, no matching result, changed preference context and unconfirmed writes. API and mobile logs can correlate a request identifier without disclosing the user's sensitive contents.
+
+Representative codes from the supplied routes and associated error contract:
+
+| Code | Interpretation |
+| --- | --- |
+| `USER_ALLERGY_INFORMATION_INCOMPLETE` | Required record information/revision unavailable |
+| `USER_RECIPE_SCREENING_UNSUPPORTED` | Declared preferences not supported by screening terminology |
+| `USER_RECIPE_SCREENING_UNAVAILABLE` | Screening reference/policy dependency unavailable |
+| `USER_RECIPE_CATALOG_EMPTY` | No relevant reviewed catalogue release/recipe data |
+| `USER_RECIPE_CATALOG_INACTIVE` | No active reviewed release |
+| `USER_RECIPE_CATALOG_INCOMPLETE` | Reviewed catalogue presentation incomplete |
+| `USER_RECIPE_SCREENED_NO_MATCH` | No generated candidates pass preliminary screening |
+| `USER_RECIPE_PREFERENCES_CHANGED` | Preference state changed while preparing or serving results |
+| `USER_MEAL_SAVE_UNCONFIRMED` | Entry write did not return confirmed success |
+
+The client must respect the status and code defined by the shared catalogue, not replace failures with unfiltered meals. Exact HTTP mappings and localised wording belong to the current deployed error catalogue.
+
+### Operational events
+
+| Event | Use |
+| --- | --- |
+| `meal_recipe_policy_decision` | Distinguish allowed/rejected mode decisions |
+| `meal_catalog_diagnostic` | Diagnose catalogue state without logging recipe contents |
+| `meal_screening_completed` | Candidate and acceptance/rejection counts |
+| `meal_screening_rejection`, `meal_screening_ambiguity` | Aggregate reasons for candidate rejection |
+| `meal_screening_refill` | Whether bounded refill was attempted and its outcome |
+| `meal_screening_delivery` | Count of chosen results |
+| `meal_suggestion_cache` | Cache miss, hit, store, bypass or coordination failure |
+| `FDC_BULK_ACTIVATED`, `FDC_BULK_ALREADY_CURRENT`, `FDC_BULK_FAILED` | Scheduled dataset import outcomes |
+
+A low acceptance count is a signal to inspect aggregate rejection reasons, improve ingredient specificity and validate regression tests. It is not evidence that the rejected dishes were actually allergen-free, nor a reason to weaken the policy.
+
+### Health and monitoring
+
+The supplied current `GET /health` handler returns a simple healthy/service JSON acknowledgement. It is a process-level liveness response, **not a comprehensive database, Redis, MinIO or AI-provider readiness probe**.
+
+Monitor dependency connectivity separately through operational logs, pool metrics, Redis and PostgreSQL monitoring, import audit results and controlled integration requests. The implementation exposes configurable Prometheus-compatible metrics; deploy appropriate access control and inspect dashboards in the authorised monitoring environment.
+
+## 14. Verification and regression testing
+
+### Suggested verification matrix
+
+| Area | Cases |
+| --- | --- |
+| Authentication | Expired-token renewal, unauthenticated requests, account boundaries |
+| Profile and diary | Invalid input, unknown fields, committed food entry, correct summary, deletion and uncertain write handling |
+| Allergy preferences | Declaration/consent consistency, unknown terms, custom preferences, unavailable registry |
+| Screening | Detected conflicts, ambiguous ingredients, invalid units/quantities, no-match and notice metadata |
+| Variety | Short first batch, one limited refill, duplicates, failed refill and partial result |
+| Cache | Repeated navigation, same meal/time zone, expiry boundary, preference modification, account switch and Redis failure |
+| USDA | Import versions, duplicates, incomplete nutrition, ambiguous matching and optional fallback |
+| Engagement | Food entry updates, goals, badges, streaks, challenge state and analytics |
+| Mobile integration | Same shared contract on Android and iOS; successful logging removes only selected card, dashboard reflects committed entry |
+| Operations | Migrations, scheduled worker, dependency failure, request correlation and metrics |
+
+Run the actual project's test suite in its dependency-complete environment, for example:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+### Evidence and limitations of earlier checks
+
+- The 28 December USDA reference package reported **13 focused tests** using synthetic archive data and mocked database operations.
+- The 30 December meal-variety package reported **21 mock/structural regression tests** and Python compilation checks; the screening tests used an explicitly test-only identity lemmatiser because the real dependency was unavailable in that test environment.
+- Those test results do not establish live USDA, Redis, PostgreSQL, OpenAI or mobile integration correctness. Do not deploy the test-only shim.
+- The operator reported successful reference imports and subsequent functioning meal suggestions and caching. Cache/storage and screen behaviour must still be verified on the intended production version.
+
+## 15. Engineering evolution
+
+The original implementation provided core user profile, onboarding, food tracking and cuisine-aware meal suggestions. Subsequent changes expanded the service and addressed observed failures.
+
+| Period / change | Engineering problem and resulting design |
+| --- | --- |
+| Earlier hardening | Share nutrition-goal validation between write paths, reject invalid numeric values, allowlist profile updates and parameterise SQL values. |
+| December 2026: error handling | Replace ambiguous generic errors with structured codes and request identifiers across backend/mobile contracts. |
+| 26–28 December: allergy catalogue | Separate declared preferences, reference taxonomy, eligibility and independently reviewed recipe releases. Diagnose empty catalogue state rather than treating a stored allergy as an automatic reason to block all recommendations. |
+| 28 December: USDA import | Create separate versioned reference tables and scheduled ingestion; preserve reviewed catalogue independence, coverage limits and provenance. |
+| 28 December: screened generation | Introduce a distinct, capability-negotiated preliminary screened AI idea mode, with explicit uncertainty and no safety certification. |
+| 28–29 December: cultural and time context | Retain history-based cuisine preference and meal-period inputs through the screened generation pipeline. |
+| 29 December: cache and contract | Add contextual Redis caching, concurrency coordination, preference revalidation and consistent screened result metadata across clients. |
+| 30 December: variety | Improve ingredient precision and add a bounded, independently screened refill without promising three accepted results or weakening conflict checks. |
+
+The 30 December production diagnosis identified a breakfast batch with eight candidates, of which one was accepted and seven were rejected for ambiguous ingredient categories. A later request hit the cached batch. The variety change addressed that behaviour by increasing opportunity for sufficiently specified candidates rather than treating ambiguity as safe. This is a recorded engineering diagnosis, not a quantified nutrition-accuracy improvement.
+
+## 16. Known limitations and roadmap
+
+- Expand regional food-reference coverage and supported ingredient vocabulary while preserving clear provenance.
+- Extend screened terminology and language support with reviewed reference material and regression testing.
+- Build evidence-backed reviewed recipe inventory and controlled publication/revocation procedures.
+- Improve estimate correction and feedback evaluation. Capture measured outcomes before claiming improvements to recognition accuracy or nutrition accuracy.
+- Improve persisted consumed-suggestion reconciliation and duplicate-write handling across sessions.
+- Verify feature configuration, deployment status, full dependency readiness and real-device integration before claiming release-wide behaviour.
+
+The system aims to improve relevance, consistency and the usefulness of nutrition data without misrepresenting an AI-generated idea as a verified allergen-safe recipe.
+
+---
+
+*Originally documented from 4 July 2025. Technical documentation baseline updated: 30 December 2026. Based on supplied implementation snapshots, patch notes and user-reported operational results; not a new independent audit of the running service.*

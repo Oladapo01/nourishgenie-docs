@@ -1,354 +1,658 @@
-# Image Service
+# NourishGenie — Image Service
 
-This repository contains the Image Service, a vital microservice for the NourishGenie application backend. Its primary function is to leverage AI for analyzing food images, extracting nutritional information, and providing meal suggestions. It integrates with a commercial vision-language AI API, uses Redis for caching analysis results, and interacts with the User Service to save food entries.
+**AI-assisted food recognition, nutrition estimation and interactive meal refinement.**
 
------
+[System documentation](README.md) · [Android](android.README.md) · [iOS](ios.README.md) · [API gateway](api-gateway.README.md) · [User service](user_service.README.md)
 
-## 1\. Overview
+The Image Service is the visual intelligence component of NourishGenie. It converts user-submitted food photographs into structured nutritional estimates, enables users to clarify or correct those estimates, recognises ingredients for recipe discovery and coordinates with the User Service to persist food entries and feedback.
 
-The Image Service acts as the intelligent processing unit for user-uploaded food photos. When a user uploads an image, this service takes it, processes it, sends it to an external AI model for analysis, caches the results, and can then record the analysis as a food entry linked to the user. This ensures efficient, scalable, and AI-powered food recognition within the application.
+This document describes the supplied implementation and changes through **30 December 2026**. The latest supplied Image Service integration is the December 28 screened-recipe backend update, considered alongside the subsequent shared backend and mobile integration work. Implementation details are distinguished from reported deployment behaviour and planned improvements.
 
------
+## Contents
 
-## 2\. Features
+- [Service overview](#1-service-overview)
+- [Architecture and technology](#2-architecture-and-technology)
+- [Image intake and food recognition](#3-image-intake-and-food-recognition)
+- [Nutrition estimation and provenance](#4-nutrition-estimation-and-provenance)
+- [Interactive clarification](#5-interactive-clarification)
+- [Feedback and corrections](#6-feedback-and-corrections)
+- [Ingredient discovery and recipe generation](#7-ingredient-discovery-and-recipe-generation)
+- [USDA FoodData Central integration](#8-usda-fooddata-central-integration)
+- [Caching and performance](#9-caching-and-performance)
+- [API reference](#10-api-reference)
+- [Configuration and deployment](#11-configuration-and-deployment)
+- [Security and privacy](#12-security-and-privacy)
+- [Observability and troubleshooting](#13-observability-and-troubleshooting)
+- [Verification and regression testing](#14-verification-and-regression-testing)
+- [Engineering evolution](#15-engineering-evolution)
+- [Known limitations and roadmap](#16-known-limitations-and-roadmap)
 
-  * **AI-Powered Food Analysis**: Integrates with **a state-of-the-art multimodal vision-language model** to interpret food images and extract detailed nutritional information (dish name, calories, macros, portion size, ingredients).
-  * **Ingredient Detection, Recipe Generation, and Macro Suggestions**: Beyond single-image food analysis, the service also exposes endpoints for detecting ingredients in an image, generating recipes, and suggesting macro breakdowns — all backed by the same vision AI integration and subject to the same subscription gate described below.
-  * **Server-Side Subscription Enforcement**: The four endpoints that spend AI-provider credit (`/analyze-food`, `/analyze-ingredients`, `/generate-recipes`, `/macro-suggestions`) are gated server-side on the caller's subscription/trial status, rather than relying on the client to hide the feature. The gate runs before the cache lookup, since the analysis cache is keyed on image hash rather than user — letting a cache hit through would give a lapsed subscriber free access to any previously-analyzed image.
-  * **Non-Food Rejection**: Images classified as not food are rejected with a distinct response rather than a generic analysis, with a per-user strike counter to limit repeated non-food submissions (a non-food image still costs one vision AI call to classify, so unlimited free classification would be a cost hole).
-  * **Image Pre-processing**: Resizes and converts images to optimize them for AI model input.
-  * **Intelligent Caching**: Utilizes **Redis** to cache image analysis results based on image hashes, significantly reducing redundant AI API calls and improving response times for duplicate images.
-  * **Food Entry Persistence**: Optionally saves the analyzed food data as a new food entry in the **User Service** for the authenticated user.
-  * **Robust Error Handling**: Implements retries for vision AI API calls using `tenacity` to handle transient network issues or API rate limits.
-  * **Authentication & Authorization**: Protects its endpoints using **JWT verification**, ensuring only authenticated users can submit images for analysis. The one endpoint intended for internal service-to-service use accepts either a valid user JWT or a shared internal secret, rather than being open to any caller.
-  * **Upload Validation**: Enforces a maximum request size and validates that uploaded content is actually a well-formed image before it reaches the AI pipeline, rejecting oversized or malformed uploads early.
-  * **Health Check**: Provides a `/health` endpoint with checks for Redis and vision AI API key configuration, indicating service readiness.
-  * **Secure Configuration**: Loads sensitive API keys and passwords from Docker secrets.
-  * **Containerized Deployment**: Designed for easy deployment with Docker, including a custom entrypoint script for robust secret loading and service readiness checks.
+## 1. Service overview
 
------
+| Domain | Responsibilities |
+| --- | --- |
+| Visual recognition | Interpret food images and identify visible dishes, components and ingredients |
+| Nutrition estimation | Produce estimated energy, macronutrients and serving information; preserve unavailable values explicitly |
+| Interactive refinement | Ask bounded clarification questions and recompute estimates from the original baseline |
+| Correction feedback | Generate correction options and forward feedback and corrections to the User Service |
+| Ingredient discovery | Recognise ingredients for recipe search |
+| Recipe search | Stream general recipe ideas or delegate allergy-sensitive requests to the authoritative User Service policy |
+| Nutrition references | Optionally enrich generated recipes with USDA ingredient-level nutrition estimates |
+| Persistence | Coordinate optional food entry creation with the User Service |
+| Entitlement | Enforce subscription status on primary food-analysis and recipe-generation routes |
+| Reliability | Validate uploads, cache analysis, manage clarification sessions, classify errors and observe dependencies |
 
-## 3\. Technology Stack
+The service does not identify allergens from appearance with certainty, measure food mass from a photograph, or establish laboratory-verified nutritional values. Its purpose is to reduce friction in food logging while keeping estimates, unknown information and user input distinguishable.
 
-  * **Python 3.11**: Primary programming language.
-  * **Flask**: Lightweight web framework for handling HTTP requests.
-  * **Gunicorn**: WSGI HTTP server for running the Flask application in production.
-  * **Pillow (PIL)**: For image manipulation (resizing, format conversion).
-  * **Requests**: For making HTTP requests to the vision AI provider and User Service.
-  * **Redis**: In-memory data store for caching and potentially for session/token management.
-      * `redis-py`: Python client for Redis.
-  * **`PyJWT`**: For JSON Web Token (JWT) verification.
-  * **`tenacity`**: For adding retry logic to external API calls.
-  * **Docker**: For containerization and deployment.
-  * **Vision-Language AI Provider**: A commercial multimodal vision-language model, used for interpreting food images (kept vendor-neutral in this document).
+## 2. Architecture and technology
 
------
+```mermaid
+flowchart TB
+    A["Android / iOS"] --> GW["API gateway"]
+    GW --> I["Image Service · Flask"]
+    I --> R[("Redis")]
+    I --> O["OpenAI · vision / text"]
+    I --> S["Subscription Service"]
+    I --> U["User Service"]
+    U --> P[("PostgreSQL · user data / feedback")]
+    I --> F["USDA FoodData Central · optional recipe enrichment"]
+    I --> L[("Local food reference dataset · optional")]
+```
 
-## 4\. Getting Started
+### 2.1. Technology stack
 
-These instructions will guide you through setting up and running the Image Service.
+| Technology | Purpose |
+| --- | --- |
+| Python 3.11 / Flask | HTTP API, request orchestration and validation |
+| Gunicorn | Containerised WSGI application serving |
+| Pillow | Image parsing, format validation, resizing and conversion |
+| OpenAI | Multimodal food recognition and text-based generation or recovery |
+| Redis / redis-py | Analysis caching, Q&A state, subscription status caching and operational counters |
+| Requests | Pooled HTTP requests to upstream services |
+| PyJWT | Access-token validation |
+| Tenacity | Bounded retry policies on selected external operations |
+| USDA FoodData Central | Optional ingredient-level nutrient reference source |
+| PostgreSQL | Optional locally imported food reference lookup; user data and feedback remain owned by the User Service |
+| Docker / Railway | Container build and service deployment |
 
-### 4.1. Prerequisites
+### 2.2. Service ownership
 
-  * Python 3.11+
-  * `pip`
-  * Docker and Docker Compose (recommended for local development)
-  * Redis instance (local or remote)
-  * the vision AI provider API Key (requires access to the vision-language model)
-  * User Service (running and accessible if you want to save food entries)
+The camera and photo-selection experience resides in the mobile applications. The Image Service owns analysis and clarification; the User Service owns the canonical food diary, allergy preferences, personalised meal recommendation policy and persisted feedback. The Subscription Service determines entitlement. The API gateway provides the mobile-facing service routing layer.
 
-### 4.2. Local Setup (without Docker - for development purposes)
+Time-aware, culturally personalised recommendations on the Meals tab are primarily generated by the User Service, not by the photo-analysis endpoint. The Image Service contributes ingredient-based recipe discovery without replacing that workflow.
 
-Running the Image Service directly without Docker is possible for development but requires manual setup of environment variables/secrets.
+## 3. Image intake and food recognition
 
-1.  **Clone the repository:**
+### 3.1. Request lifecycle
 
-    ```bash
-    git clone https://github.com/Oladapo01/FoodTrackerApp.git/image-service
-    cd image-service
-    ```
+```mermaid
+flowchart TD
+    U["Authenticated multipart upload"] --> E{"Entitled?"}
+    E -- No --> X["Structured entitlement error"]
+    E -- Yes --> V{"Valid image?"}
+    V -- No --> Y["Structured upload error"]
+    V -- Yes --> C{"Analysis cache hit?"}
+    C -- Yes --> N["Reuse analysis"]
+    C -- No --> P["Resize / encode image"]
+    P --> AI["Vision analysis"]
+    AI --> F{"Food detected?"}
+    F -- No --> NF["Non-food response / strike handling"]
+    F -- Yes --> Q["Normalise nutrition and questions"]
+    Q --> N
+    N --> S{"Clarification required?"}
+    S -- Yes --> R["Create user-bound Redis session"]
+    S -- No --> A["Return analysis and optional save"]
+    R --> A2["Return analysis, questions and session"]
+```
 
-2.  **Create a virtual environment and activate it:**
+### 3.2. Upload validation
 
-    ```bash
-    python3.11 -m venv venv
-    source venv/bin/activate
-    ```
+- The primary endpoint accepts a multipart form containing an `image` file.
+- Authentication and entitlement checks run before the main analysis handler.
+- Pillow validates the underlying image bytes rather than trusting the supplied filename or MIME type.
+- Empty, malformed, unsupported or oversized files receive distinct errors.
+- The supplied configuration defaults limit file size to 12 MiB and decoded dimensions to 50 million pixels; the configured format allowlist contains JPEG, PNG, WEBP, HEIF and HEIC (actual decoding support depends on the installed image libraries).
+- Resizing and encoding reduce the amount of image data passed to the model.
+- Non-food classification is handled separately from food analysis, with per-user strike accounting to discourage repeated non-food uploads.
 
-3.  **Install dependencies:**
+These checks reduce invalid work and upstream spend. They do not authenticate the content of a photograph or guarantee correct identification.
 
-    ```bash
-    pip install -r requirements.txt
-    ```
+### 3.3. Structured visual recognition
 
-4.  **Set up environment variables and secrets:**
+The recognition pipeline interprets the dish and visible ingredients, estimates portions and nutrients, and may describe multiple components rather than collapsing all visual evidence into a single item. Comprehensive analysis can include item identities, attributes, confidence information and clarification questions. The compatibility formatter exposes the aggregate analysis expected by the mobile clients.
 
-    For local development **without Docker**, you'll need to manually manage environment variables and potentially create dummy secret files to match how `app.py` expects to read them from `/run/secrets/`.
+Image evidence is inherently limited: hidden ingredients, cooking oil, sauces, precise serving weights, recipe substitutions and cross-contact conditions cannot reliably be inferred from appearance.
 
-    Create a `.env` file in the root of the project (for local development convenience, **do not commit this file to Git**):
+## 4. Nutrition estimation and provenance
 
-    ```
-    REDIS_HOST=localhost
-    REDIS_PORT=6379
-    # REDIS_PASSWORD=your_redis_password # Use a secrets file in production
+### 4.1. Estimate lifecycle
 
-    # VISION_API_KEY=your_vision_api_key # Use a secrets file in production
-    VISION_MODEL=vision-model-v1
-    VISION_API_TIMEOUT=30
-    CACHE_TTL_SECONDS=3600
+The service attempts to preserve valid primary vision estimates. Incomplete or invalid nutrient results may trigger a separate text-based recovery estimate with available dish, ingredient, portion and preparation context. Recovery is not a reference-database lookup.
 
-    # USER_SERVICE_URL points to the User Service. 
-    # If running User Service locally, use its exposed port.
-    USER_SERVICE_URL=http://localhost:8082
+`finalize_food_analysis_nutrition` is responsible for preparing the model result for downstream delivery:
 
-    # These would typically be managed via Docker secrets or Kubernetes secrets.
-    # For local testing without Docker, you'd need to create them as local files.
-    # Example:
-    # mkdir -p /run/secrets # Create this directory
-    # echo "your_strong_redis_password" > /run/secrets/redis_password
-    # echo "your_vision_api_key" > /run/secrets/vision_api_key
-    # echo "your_super_secret_jwt_key" > /run/secrets/jwt_secret
-    ```
+1. Establish a consistent item and question structure where comprehensive analysis is enabled.
+2. Retain finite, non-negative nutrient values when the estimate satisfies completeness checks.
+3. Attempt recovery for missing or invalid primary nutrition where applicable.
+4. Mark nutrition unavailable if recovery fails to produce a usable estimate.
+5. Aggregate compatible estimates for mobile responses without fabricating a complete total from an incomplete component.
 
-    **Important Note on Secrets:** In production, sensitive values like `REDIS_PASSWORD`, `VISION_API_KEY`, and `JWT_SECRET` **must** be managed using secure mechanisms like Docker Secrets (as implemented in the `Dockerfile` and `docker-entrypoint.sh`) or Kubernetes Secrets. **Never** hardcode secrets or expose them directly in `.env` files that are committed to version control.
+Zero grams of a particular macronutrient can be legitimate. Missing values and invalid results are not treated as equivalent to zero.
 
-5.  **Run the application:**
+### 4.2. Mobile response semantics
 
-    ```bash
-    gunicorn --bind 0.0.0.0:8083 --workers 1 --threads 2 app:app
-    ```
+| Field | Meaning |
+| --- | --- |
+| `analysis.name` / `foodName` | Recognised food name |
+| `analysis.servingSize` | Estimated serving description |
+| `analysis.ingredients` | Recognised or model-estimated ingredients |
+| `analysis.calories` | Estimated energy in kcal, or null if unavailable |
+| `analysis.protein`, `carbs`, `fat` | Estimated macronutrients in grams, or null if unavailable |
+| `analysis.confidence` / `confidenceScore` | Model/pipeline confidence signal; not calibrated clinical accuracy |
+| `analysis.nutritionStatus` | `estimated` or `unavailable` |
+| `analysis.nutritionSource` | Provenance such as `ai_estimate` or `ai_retry_estimate`; null when unavailable |
+| `requiresQA`, `sessionId`, `questions` | Clarification workflow metadata |
+| `warnings` | Structured warnings when applicable, including unconfirmed optional persistence |
 
-    (You might use `flask run` directly for simpler development, but Gunicorn is closer to the production setup).
+The response includes compatibility names used by the Android schema. The iOS and Android clients should respect explicit nutrition status rather than inventing a zero-calorie meal or assuming every successful HTTP response contains complete nutrition.
 
-### 4.3. Docker Deployment
+### 4.3. Food entry persistence
 
-The `Dockerfile` provides a production-ready image for the Image Service. It installs necessary system dependencies for image processing (like `ffmpeg`, `libgl1`), Python packages, sets up a non-root user, and uses a robust `docker-entrypoint.sh` script to manage secrets and service dependencies.
+The optional `save=true` parameter on `POST /analyze-food` requests a food entry creation when the handler returns a completed analysis. The service forwards the entry to the User Service under the authenticated user context. Unavailable nutrition cannot be persisted through this helper. A save failure can produce a warning while preserving the analysis response; the client must not interpret an unconfirmed save as a successful diary mutation.
 
-1.  **Build the Docker image:**
+The supplied automatic-save helper currently assigns `mealType: lunch` rather than deriving the time-aware meal period. Also, the compatibility formatter does not expose the saved entry ID directly. Prefer the explicit mobile diary logging flow where meal type and persistence confirmation matter; these are limitations to review before relying on automatic save.
 
-    ```bash
-    docker build -t your-repo/image-service:latest .
-    ```
+Interactive Q&A returns a refined analysis; its endpoint is not an implicit food diary save. The mobile workflow can review and log the final result using the existing User Service contract.
 
-    Replace `your-repo/image-service` with your desired image name.
+## 5. Interactive clarification
 
-2.  **Run the Docker container (example with Docker Compose):**
+The Q&A system is intended to make uncertain observations more useful, not to present the model as a measuring instrument. It asks questions about attributes that the photograph alone cannot resolve.
 
-    It's highly recommended to use **Docker Compose** for local development and orchestration with other services (API Gateway, Redis, User Service). A `docker-compose.yml` snippet for the Image Service would look like this:
+### 5.1. Session lifecycle
 
-    ```yaml
-    version: '3.8'
-    services:
-      image-service:
-        build:
-          context: ./image-service # Assuming image-service is a sub-directory
-          dockerfile: Dockerfile
-        ports:
-          - "8083:8083" # Exposed internally, API Gateway handles external access
-        environment:
-          REDIS_HOST: redis
-          REDIS_PORT: 6379
-          USER_SERVICE_URL: http://user-service:8082 # Name of user service in compose network
-          VISION_MODEL: vision-model-v1
-          VISION_API_TIMEOUT: 60 # Increased timeout for potentially longer AI responses
-          CACHE_TTL_SECONDS: 3600
-        secrets:
-          - redis_password
-          - vision_api_key
-          - jwt_secret
-        depends_on:
-          redis:
-            condition: service_healthy
-          user-service: # If you want to ensure user-service is up for saving entries
-            condition: service_healthy
-        healthcheck:
-          test: ["CMD", "curl", "-f", "http://localhost:8083/health"]
-          interval: 30s
-          timeout: 10s
-          retries: 5
-          start_period: 45s # Allow time for entrypoint script and Redis connection
-      redis:
-        image: redis:6-alpine
-        command: redis-server --requirepass $(cat /run/secrets/redis_password)
-        secrets:
-          - redis_password
-        healthcheck:
-          test: ["CMD-SHELL", "redis-cli -a $(cat /run/secrets/redis_password) ping"]
-          interval: 10s
-          timeout: 5s
-          retries: 5
-      user-service:
-        # ... user-service configuration here
-        # ensure it has a healthcheck and exposes its port
-    secrets:
-      redis_password:
-        file: ./secrets/redis_password.txt # Create this file with your Redis password
-      vision_api_key:
-        file: ./secrets/vision_api_key.txt # Create this file with your vision AI API key
-      jwt_secret:
-        file: ./secrets/jwt_secret.txt # Create this file with a strong, random JWT secret
-    ```
+```mermaid
+sequenceDiagram
+    participant M as Mobile client
+    participant I as Image Service
+    participant R as Redis
+    participant O as OpenAI
+    M->>I: Analyze image with enableQA=true
+    I->>O: Structured visual analysis
+    O-->>I: Items, estimates, questions
+    I->>I: Validate nutrition and questions
+    I->>R: Store baseline and user-bound session
+    I-->>M: Analysis, sessionId, questions
+    M->>I: Submit question responses
+    I->>R: Read session and validate ownership
+    I->>I: Rebuild from baseline and cumulative answers
+    I->>R: Atomic session update
+    I-->>M: Refined finalAnalysis or structured error
+```
 
-    To run this `docker-compose.yml`:
+A cache hit requiring clarification also creates a fresh user-bound session. The cached observation is not itself a user's active Q&A state.
 
-    1.  Create a `secrets` directory in your root project folder.
-    2.  Inside `secrets`, create `redis_password.txt`, `vision_api_key.txt`, and `jwt_secret.txt` and fill them with your actual secrets.
-    3.  From the directory containing your `docker-compose.yml`, run:
-        ```bash
-        docker compose up --build
-        ```
+The default session lifetime is 1,800 seconds. The question budget and confidence threshold are configurable and the handler enforces bounded question input. Redis optimistic transactions protect concurrent updates, and the service rejects sessions belonging to another user, invalid question IDs, duplicate answers and completed or expired sessions.
 
-### 4.4. `docker-entrypoint.sh` Explained
+### 5.2. Deterministic refinement
 
-This custom entrypoint script provides robust startup logic for the container:
+| User clarification | Treatment in the supplied implementation |
+| --- | --- |
+| Portion size | Recompute from the original estimate when baseline and revised mass are established |
+| Cooking method or appliance | Record the clarified method; do not apply a blanket speculative fat multiplier |
+| Added cooking fats | Adjust by the difference from a confirmed baseline only when the relevant quantities are established |
+| Other attributes | Record the answer and preserve uncertainty where there is no supported quantitative adjustment |
+| Skip remaining questions | Complete the session using available observations and answers |
 
-  * **Secret Loading**: It waits for Docker secrets (mounted into `/run/secrets`) to become available before proceeding. This prevents the application from starting prematurely if secrets aren't ready. It then exports them as environment variables.
-  * **Redis Readiness Check**: Uses `netcat` (`nc`) to verify that the Redis server is reachable and listening on its port before the main application starts. This ensures the service has its dependencies met.
-  * **Execution**: Finally, it `exec`s the main `CMD` (Gunicorn server), ensuring proper signal handling by Docker.
+Each update reconstructs the result from the immutable starting estimate and cumulative answers. Reapplying a portion change to an already-adjusted estimate would otherwise compound the adjustment. When required information is missing, warnings explain why a numerical change was not made.
 
------
+### 5.3. Client interaction
 
-## 5\. API Endpoints
+Submit the exact question IDs and option values returned by the API. The client should not invent options, resubmit already committed answers, or treat session expiry as permanent failure. If the user skips clarification, preserve the estimate's limitations.
 
-The Image Service exposes the following RESTful API endpoints:
+A response with `nutritionStatus: unavailable` must not be represented as a measured zero. The refined `finalAnalysis` carries the same distinction between an estimate and missing nutrition.
 
-### 5.1. Image Analysis
+## 6. Feedback and corrections
 
-#### `POST /analyze-food`
+The Image Service supports two complementary workflows:
 
-  * **Description**: Analyzes an uploaded food image using a state-of-the-art multimodal vision-language model to extract nutritional information. It checks a Redis cache first and saves results to cache. Optionally, it can save the analysis as a food entry to the User Service.
-  * **Authorization**: Requires a valid **Access Token** in the `Authorization: Bearer <token>` header.
-  * **Request Content**: `multipart/form-data` with an `image` field containing the image file.
-  * **Query Parameters**:
-      * `save` (optional, boolean): Set to `true` to save the analysis result as a food entry in the User Service. Default is `false`.
-  * **Response (200 OK)**:
-    ```json
+- **Clarification:** resolve missing context for the current analysis.
+- **Correction:** record a disagreement with the recognition result and give the user a way to select or describe a better interpretation.
+
+```mermaid
+flowchart LR
+    A["Food analysis"] --> B["User identifies an issue"]
+    B --> C["Request correction options"]
+    C --> D["Record feedback event in User Service"]
+    D --> E["Return feedbackId and candidate options"]
+    E --> F["User selects option / enters correction"]
+    F --> G["Submit correction"]
+    G --> H["User Service persists confirmed feedback"]
+```
+
+### 6.1. Current correction contract
+
+`POST /analysis/corrections` accepts the analysis result and optional session/image references. If the supplied analysis does not have a feedback ID, the Image Service requests a feedback event from the User Service, then generates correction options. It returns `feedbackId` and `options`.
+
+`POST /analysis/corrections/submit` forwards the feedback ID and correction type, with `selectedOption` or `freeText` as appropriate, to the User Service. The response distinguishes confirmed success from an unconfirmed upstream outcome.
+
+The older `/submit-correction` and `/get-corrections` routes remain registered for compatibility. They are not separate model-training systems. Feedback persistence is associated with the User Service; option generation and persistence confirmation should be assessed separately. The analysis response can also emit a locally generated feedback identifier, which by itself is not proof that a corresponding database event exists. Verify the end-to-end feedback association when testing both clients.
+
+### 6.2. Feedback loop and future learning
+
+Structured feedback provides material for evaluating recognition errors, understanding recurring corrections and improving future models or prompts. Capturing a correction does not automatically retrain the underlying OpenAI model, and there is no demonstrated continuous-learning or calibrated accuracy system in this supplied implementation.
+
+For future evaluation, retain a clear distinction between the original prediction, the user correction, independent ground truth where available, and any subsequently deployed model or prompt version.
+
+## 7. Ingredient discovery and recipe generation
+
+### 7.1. Ingredient recognition
+
+`POST /analyze-ingredients` detects visible ingredients from an uploaded image. It validates the upload, checks Redis for a cached result, invokes ingredient detection when needed, and returns an ingredient list for discovery.
+
+Unlike full meal analysis, its primary output is ingredient identity rather than a complete nutrition estimate. This supports the user who wants ideas for food already available at home.
+
+### 7.2. Authoritative recipe policy
+
+Before generating recipes, the Image Service requests a fresh eligibility decision from the User Service. This prevents independent recipe-generation paths from contradicting the user's stored allergy preferences and policy state.
+
+```mermaid
+flowchart TD
+    A["Authenticated recipe search"] --> S{"Entitled?"}
+    S -- No --> E["Structured error"]
+    S -- Yes --> U["User Service: fresh eligibility"]
+    U --> M{"Explicit recipe mode"}
+    M -- general --> O["Image Service: general AI stream"]
+    O --> N["Optional USDA enrichment"]
+    M -- screened --> D["User Service: screened search"]
+    M -- reviewed --> D
+    D --> V["Validate returned mode / provenance"]
+    V --> R["SSE recipe events"]
+    N --> R
+    M -- unavailable --> E
+    V -- invalid --> E
+```
+
+| Mode | Delivery behaviour |
+| --- | --- |
+| General | Image Service generates recipe ideas and may add USDA nutrient references |
+| Screened | Compatible clients opt in; User Service applies its screening policy and returns explicitly unverified results |
+| Reviewed | User Service supplies eligible reviewed-catalogue results when configured and available |
+| Unavailable | Return a structured policy or dependency error; no unfiltered AI fallback |
+
+The screening capability is communicated through `X-NG-Recipe-Screening: v1`. This is a contract negotiation signal, not a claim of verification. Screened recipe delivery is enabled and governed by the User Service. Older or incompatible clients may be restricted to the reviewed mode according to that service's policy.
+
+The reviewed catalogue is separate from the food reference data. An imported USDA dataset or the 14-category UK registry does not establish the existence of a reviewed recipe release. The User Service's screening implementation can deliver eligible AI ideas without requiring that empty reviewed catalogue to be populated.
+
+### 7.3. Recipe streams
+
+`POST /generate-recipes` accepts ingredients and optional dietary restrictions. For general generation the service emits recipe JSON objects as they become available. For screened or reviewed results it obtains and validates the delegated response before emitting those objects.
+
+The content type is `text/event-stream`. Each successful recipe is sent as a `data:` event; a successful stream concludes with `data: [DONE]`. An error after streaming has started is communicated in an error event rather than changing the original HTTP status.
+
+The response applies private, no-store caching and disables proxy buffering where supported. Clients must distinguish an error event, a successful terminal event and an interrupted connection.
+
+### 7.4. Macro-aware suggestions
+
+`POST /macro-suggestions` is a distinct subscription-gated AI suggestion route that accepts a macro budget, optional buffers, dietary constraints and available ingredients. The response includes suggestions and a budget analysis. This route is not equivalent to the screened-recipe policy workflow: its supplied handler passes constraints to generation, but does not call the same authoritative recipe-eligibility and screening functions.
+
+Do not use this endpoint as a substitute for allergy-screened recipe delivery. Its outputs are AI estimates, not individually validated dietary or allergy advice.
+
+## 8. USDA FoodData Central integration
+
+The food reference integration separates nutritional evidence from allergy screening.
+
+### 8.1. Reference lookup
+
+The supplied `services/usda_fdc.py` and `services/food_reference_lookup.py` modules implement optional ingredient-level enrichment for generated recipes. Depending on configuration, lookup can consult a locally imported dataset, cached reference records and bounded FoodData Central API requests.
+
+The supplied local lookup queries active Foundation and SR Legacy records; it does not use all three imported datasets for exact matching. Reference matching requires an interpretable ingredient quantity in grams, a usable food record and required nutrient fields. Ambiguous, incomplete or unmatched ingredients do not produce falsely complete nutrient totals.
+
+### 8.2. Calculation and source labelling
+
+For each matched ingredient, the reference nutrient quantity is estimated by multiplying the per-100 g value by ingredient grams divided by 100. If all ingredients are matched, the total is divided by the number of servings.
+
+The returned `nutrition_reference` metadata records match coverage, FDC identifiers, descriptions, data types, energy nutrient IDs and the displayed source. Its possible coverage states are `complete`, `partial` and `unavailable`.
+
+- By default the displayed nutrition remains the original AI estimate.
+- If `USDA_FDC_APPLY_ESTIMATES=true`, complete eligible matches may replace the displayed values with the reference-derived estimate; the original AI values are retained in provenance.
+- Partial totals are never silently mixed with the AI totals to claim a complete reference-based result.
+- Recipe reference enrichment does not assess allergens, preparation-related nutrient retention, or actual cross-contact.
+- The optional reference path can degrade without preventing otherwise permitted general recipe suggestions.
+
+Photographic estimates and their recovery remain AI-derived in the supplied photo-analysis pipeline. The optional USDA recipe enrichment is not evidence that an individual photographed meal has been matched to a USDA record.
+
+### 8.3. Shared reference data
+
+The User Service documentation describes the imported Foundation, SR Legacy and Survey releases and the separate regulatory allergen registry. The reported December 28 database import contained 13,649 food reference records across three active releases. That is shared reference-data coverage, not a count of verified recipes or the number of photographs the Image Service can recognise.
+
+Source: [USDA FoodData Central](https://fdc.nal.usda.gov/). See the [User Service documentation](user_service.README.md) for release management, allergen registry ownership and recommendation policy.
+
+## 9. Caching and performance
+
+| State | Cache design |
+| --- | --- |
+| Food analysis | Image-content hash, versioned analysis key and locale; comprehensive mode includes clarification parameters |
+| Ingredient detection | Image-content hash under an ingredient-analysis namespace |
+| Q&A | Per-session Redis record with authenticated owner, baseline, answers and completion state |
+| Subscription | Per-user entitlement cache with short freshness and bounded stale-data policy |
+| Non-food strikes | Per-user counter over a configured interval |
+| USDA reference lookup | Cached usable reference results, optional local lookup and budgeted external calls |
+
+Analysis-result caching and user-specific state have different lifecycles. Shared image-derived data must not carry another user's session or diary information. The entitlement gate occurs before cached analysis is served. The supplied entitlement implementation includes a fail-open availability policy during dependency outages; this is a deliberate trade-off rather than a guarantee of fail-closed enforcement. Review the outage policy and test its cost and entitlement implications before describing enforcement as unconditional.
+
+The default analysis cache TTL is 3,600 seconds. The Q&A TTL is separately configurable. The service avoids caching certain missing/zero-confidence results and recreates clarification sessions where necessary.
+
+The time-aware Meals-tab cache is owned by the User Service. Navigation between tabs should not be described as a feature of the Image Service's image-hash cache.
+
+Additional performance controls include image resizing, pooled HTTP requests, selected bounded retries and configurable upstream latency budgets. These mechanisms reduce unnecessary work; no latency percentile or cost-saving percentage is claimed without measurement.
+
+## 10. API reference
+
+The paths below are registered by the Image Service Flask application. Through the system gateway they use the `/image-service` prefix. The table describes route decorators in the supplied source; it does not imply that every protected route has identical entitlement rules.
+
+| Method | Service path | Purpose | Access |
+| --- | --- | --- | --- |
+| POST | `/analyze-food` | Analyse uploaded food image, optionally start Q&A or save completed analysis | JWT + subscription |
+| POST | `/submit-qa` | Submit clarification answers to an existing session | JWT, session ownership |
+| POST | `/analyze-ingredients` | Recognise ingredients in a photo | JWT + subscription |
+| POST | `/generate-recipes` | Ingredient-based recipe search, SSE response | JWT + subscription + eligibility policy |
+| POST | `/macro-suggestions` | Generate macro-aware suggestions | JWT + subscription |
+| POST | `/analysis/corrections` | Initialise feedback and generate correction options | JWT |
+| POST | `/analysis/corrections/submit` | Forward feedback correction | JWT |
+| POST | `/get-corrections` | Legacy correction option generation | JWT |
+| POST | `/submit-correction` | Legacy correction submission | JWT |
+| GET | `/health` | Liveness and dependency diagnostics | Operational probe |
+| GET | `/readiness` | Readiness assessment | Operational probe |
+| GET | `/metrics` (default) | Configurable operational metrics endpoint | Deployment-configured protection |
+
+### 10.1. Analyse a food image
+
+```bash
+curl --fail-with-body \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -F "image=@meal.jpg" \
+  -F "enableQA=true" \
+  -F "questionBudget=4" \
+  -F "confidenceThreshold=0.7" \
+  "${IMAGE_SERVICE_URL}/analyze-food"
+```
+
+The following illustrates a completed response with unavailable nutrient information; it is not an observed model result.
+
+```json
+{
+  "analysis": {
+    "name": "Example meal",
+    "foodName": "Example meal",
+    "servingSize": null,
+    "ingredients": [],
+    "calories": null,
+    "protein": null,
+    "carbs": null,
+    "fat": null,
+    "confidence": 0.4,
+    "confidenceScore": 0.4,
+    "nutritionStatus": "unavailable",
+    "nutritionSource": null
+  },
+  "source": "api",
+  "requiresQA": false,
+  "sessionId": "example-session",
+  "questions": null,
+  "qaMode": null,
+  "questionBudget": null
+}
+```
+
+### 10.2. Submit clarification responses
+
+```json
+{
+  "sessionId": "session-id-from-analysis",
+  "responses": [
     {
-      "analysis": {
-        "name": "Grilled Salmon with Asparagus",
-        "calories": 450,
-        "protein": 40,
-        "carbs": 10,
-        "fat": 25,
-        "servingSize": "1 fillet, 6 spears",
-        "ingredients": ["salmon", "asparagus", "olive oil", "lemon", "salt", "pepper"],
-        "confidence": 0.92,
-        "entryId": "uuid-of-new-food-entry" // Only if save=true
-      },
-      "source": "cache" // or "api"
+      "questionId": "question-id-from-analysis",
+      "selectedOptions": ["actual-option-value-from-analysis"]
     }
-    ```
-  * **Errors**: `400 Bad Request` (No image file), `401 Unauthorized` (Invalid/missing token), `403 Forbidden` (`subscription_required` — caller is neither subscribed nor in trial), `413 Payload Too Large` (upload exceeds the configured size limit), `422 Unprocessable Entity` (`not_food` — image classified as non-food), `429 Too Many Requests` (`too_many_non_food_uploads` — non-food strike limit reached), `500 Internal Server Error` (vision AI API errors, image processing errors, User Service errors).
-  * **Note**: The subscription check runs before the cache lookup and before the vision AI call, and fails open (allows the request) if the subscription service is unreachable, rather than blocking food logging during an unrelated outage.
+  ],
+  "skipRemaining": false
+}
+```
 
-#### `POST /analyze-ingredients`
+Send this body to `POST /submit-qa` with a bearer token. Replace the illustrative IDs and option with actual response values. A skip-only request can use an empty responses array and `skipRemaining: true`.
 
-  * **Description**: Detects the ingredients present in an uploaded food image via the vision AI provider, independent of full nutritional analysis. Subject to the same subscription gate, upload validation, and caching pattern as `/analyze-food`.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Request Content**: `multipart/form-data` with an `image` field.
-  * **Errors**: Same error set as `/analyze-food`.
+The response contains `finalAnalysis`, `success`, `message` and a compatibility `improvements` field.
 
-#### `POST /generate-recipes`
+### 10.3. Discover ingredients
 
-  * **Description**: Generates recipe suggestions via the vision AI provider, streamed as Server-Sent Events. Subject to the same subscription gate as `/analyze-food`.
-  * **Authorization**: Accepts either a valid **Access Token** or an internal-service secret (`X-Internal-Secret` header, constant-time compared) — a dual-accept design rather than opening the endpoint to unauthenticated callers.
-  * **Errors**: `401 Unauthorized` (neither a valid token nor a valid internal secret), `403 Forbidden` (`subscription_required`, for user-token callers).
+```bash
+curl --fail-with-body \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -F "image=@ingredients.jpg" \
+  "${IMAGE_SERVICE_URL}/analyze-ingredients"
+```
 
-#### `POST /macro-suggestions`
+### 10.4. Stream recipes
 
-  * **Description**: Suggests a macro breakdown via the vision AI provider. Subject to the same subscription gate, upload validation, and caching pattern as `/analyze-food`.
-  * **Authorization**: Requires a valid **Access Token**.
-  * **Errors**: Same error set as `/analyze-food`.
+```bash
+curl -N -X POST \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "X-NG-Recipe-Screening: v1" \
+  -d '{"ingredients":["rice","chicken"],"dietary_restrictions":[]}' \
+  "${IMAGE_SERVICE_URL}/generate-recipes"
+```
 
-### 5.2. Health Check
+The supplied ingredients are an illustrative request, not an allergy recommendation. Stored preferences and current eligibility determine the actual delivery mode. The streaming response is not an array wrapped in a single JSON document.
 
-#### `GET /health`
+### 10.5. Macro suggestions and correction input
 
-  * **Description**: Endpoint for readiness and liveness probes. Reports the health status of Redis connection and vision AI API key configuration.
-  * **Response (200 OK or 503 Service Unavailable)**:
-    ```json
-    {
-      "status": "healthy", // or "unhealthy"
-      "service": "image-service",
-      "startup_mode": false, // or true during initial startup_period
-      "checks": {
-        "redis": "connected", // or "connection failed", "not configured", "error: ..."
-        "vision_ai": "configured" // or "missing credentials"
-      }
-    }
-    ```
+Macro suggestions accept a `macroBudget` object with `caloriesRemaining`, `proteinRemaining_g`, `carbsRemaining_g` and `fatRemaining_g`. Optional fields include `safetyBuffer`, `dietaryConstraints` and `availableIngredients`. These are request field definitions, not prescribed nutritional targets.
 
------
+For the current correction submission route:
 
-## 6\. Security Considerations
+```json
+{
+  "feedbackId": "feedback-id-from-correction-options",
+  "correctionType": "freetext",
+  "freeText": "The dish was identified incorrectly."
+}
+```
 
-  * **Secrets Management**: `VISION_API_KEY`, `REDIS_PASSWORD`, and `JWT_SECRET` are securely loaded from Docker secrets at container startup using the `docker-entrypoint.sh` script. This prevents sensitive information from being exposed in environment variables or codebase.
-  * **Non-Root User**: The application runs as a non-root `appuser` within the container, limiting potential damage in case of a security breach.
-  * **JWT Protection**: Endpoints that serve individual users (`/analyze-food`, `/analyze-ingredients`, `/macro-suggestions`) are protected by JWT verification (`token_required` decorator), ensuring that only authenticated users can access the service.
-  * **Resolved: Unauthenticated Streaming Endpoint**: `/generate-recipes` was previously reachable without any authentication — a publicly-accessible endpoint that streamed the model's output on request, at the service's AI-provider expense, despite its own docstring describing it as internal-only. It now requires either a valid user JWT or a shared internal secret, compared using a constant-time comparison to avoid a timing side-channel.
-  * **Server-Side Subscription Enforcement**: Client-side paywalls can be bypassed by any client that skips the check, so entitlement (`isSubscribed OR isInTrialPeriod`) is verified server-side on every the vision AI provider-spending request, cached briefly (90s) with a longer stale-value fallback (24h) so a subscription-service blip doesn't lock out paying users. The gate deliberately runs before the cache lookup — the analysis cache is a global, image-hash-keyed cache with no per-user scoping, so a cache hit is still paid-tier output and must be gated the same as a fresh vision AI call.
-  * **Rate Limiting (External)**: The API Gateway applies a standard rate limit to the `/image-service/*` route to protect against abuse and control costs for external API calls (e.g., the vision AI provider).
-  * **Upload Size and Content Validation**: Requests are rejected with `413` before the body is buffered if the declared `Content-Length` exceeds the configured limit, and uploaded files are validated as well-formed images (not just checked by filename or declared content type) before being sent to the vision AI provider.
-  * **Non-Food Abuse Control**: An image classified as non-food still costs one vision AI call to classify, so repeated non-food submissions from the same user are capped via a Redis-backed strike counter (failing open — i.e. not blocking the request — if Redis is unavailable, since availability of the core feature takes priority over this specific abuse control).
-  * **Image Pre-processing**: Images are resized before sending to the vision AI provider, which can help mitigate potential resource exhaustion or excessively large API requests.
-  * **API Key Protection**: vision AI API key is handled securely and not exposed to the client.
-  * **Timeouts**: Requests to external APIs (the vision AI provider, User Service) include timeouts to prevent hanging connections and improve resilience.
-  * **Retry Mechanism**: The `tenacity` library adds robustness to vision AI API calls, automatically retrying transient failures with exponential backoff.
-  * **Error Message Hardening**: Endpoints were audited to stop returning raw exception text (`str(e)`) in API responses, logging the full exception server-side (`exc_info=True`) while returning a generic message to the client.
+Use `correctionType: option` with the actual `selectedOption` when selecting a returned option.
 
------
+## 11. Configuration and deployment
 
-## 7\. Project Structure
+### 11.1. Runtime configuration
 
-  * **`app.py`**: The main Flask application file, containing:
-      * Flask app initialization and CORS.
-      * Configuration loading (Redis, vision AI provider, JWT).
-      * Redis client setup with robust connection error handling.
-      * `token_required` decorator for JWT validation.
-      * Image processing logic (`resize_image_for_vision_api`).
-      * vision AI integration (`analyze_food_image` with retries).
-      * Redis caching functions (`save_to_cache`, `get_from_cache`).
-      * User Service integration (`save_food_entry`).
-      * `/analyze-food` and `/health` endpoints.
-  * **`docker-entrypoint.sh`**: A critical startup script for:
-      * Waiting for Docker secrets to be mounted.
-      * Exporting secrets as environment variables.
-      * Waiting for Redis to be available.
-      * Executing the main `gunicorn` command.
-  * **`Dockerfile`**: Defines the Docker image, including system dependencies for image processing, Python dependencies, user setup, and entrypoint configuration.
-  * **`requirements.txt`**: Lists all Python dependencies.
-  * **`secrets/`**: (Conceptual directory for Docker Compose) Contains sensitive files like `redis_password.txt`, `vision_api_key.txt`, `jwt_secret.txt` which are mounted as Docker secrets.
+| Variable | Purpose / supplied default |
+| --- | --- |
+| `OPENAI_API_KEY` | Required model credential; secret |
+| `OPENAI_MODEL` | Configurable model identifier; app default `gpt-4o-mini` |
+| `JWT_SECRET` | JWT verification secret; configure a strong deployment-specific value |
+| `INTERNAL_SERVICE_SECRET` | Authenticated internal service communication; secret |
+| `REDIS_URL` | Redis connection URL; secret when credentials included |
+| `USER_SERVICE_URL` | Reachable private User Service URL |
+| `SUBSCRIPTION_SERVICE_URL` | Reachable private Subscription Service URL |
+| `CACHE_TTL_SECONDS` | Image analysis cache TTL; 3600 |
+| `SESSION_TTL` | Q&A session TTL; 1800 |
+| `CONC_THRESHOLD` | Clarification confidence threshold; 0.7 |
+| `MAX_QUESTIONS` | Default question budget; 4 |
+| `MAX_UPLOAD_BYTES` | Maximum upload bytes; 12582912 |
+| `MAX_IMAGE_PIXELS` | Maximum image pixel count; 50000000 |
+| `SUBSCRIPTION_CACHE_TTL` | Entitlement cache freshness; 90 seconds |
+| `SUBSCRIPTION_STALE_TTL` | Stale entitlement window; 86400 seconds |
+| `OPENAI_API_TIMEOUT` | Configured API timeout; 40 seconds |
+| `OPENAI_CONNECT_TIMEOUT`, `OPENAI_READ_TIMEOUT` | Upstream HTTP timeout controls |
+| `IMAGE_LATENCY_BUDGET_MS` | Image processing latency budget; 45000 |
+| `RECIPES_LATENCY_BUDGET_MS` | Recipe generation latency budget; 45000 |
+| `SERVICE_HTTP_POOL_CONNECTIONS`, `SERVICE_HTTP_POOL_MAXSIZE` | HTTP connection pool sizing |
+| `NON_FOOD_STRIKE_LIMIT`, `NON_FOOD_STRIKE_WINDOW` | Non-food strike policy; 5 and 3600 seconds |
+| `METRICS_ENABLED`, `METRICS_PATH`, `METRICS_AUTH_TOKEN` | Metrics enablement, route and access configuration |
 
------
+### 11.2. Optional USDA reference configuration
 
-## 8\. Monitoring and Troubleshooting
+| Variable | Purpose |
+| --- | --- |
+| `USDA_FDC_ENABLED` | Enable optional enrichment; false by default |
+| `USDA_FDC_API_KEY` | FoodData Central credential |
+| `USDA_FDC_REDIS_URL` | Optional dedicated Redis URL; otherwise use `REDIS_URL` |
+| `USDA_FDC_LOCAL_DATABASE_URL` | Optional private connection to the imported food reference data |
+| `USDA_FDC_MAPPING_FILE` | Optional explicit ingredient-to-record mappings |
+| `USDA_FDC_HOURLY_BUDGET` | Configured upstream request budget; default 600 |
+| `USDA_FDC_APPLY_ESTIMATES` | Opt in to displaying estimates from complete ingredient matches; false by default |
 
-  * **Logs**: The service logs informational messages and errors to standard output/error. Integrate with a centralized logging solution to collect and analyze these logs.
-      * Look for `Error analyzing food image` or `Vision API request failed` for issues with AI processing.
-      * Check `Redis connection error` for caching problems.
-      * Monitor `Cache hit` and `Cache miss` logs to understand caching efficiency.
-      * Review `Error saving food entry to user service` for issues with saving data.
-  * **Health Check (`/health`)**: Regularly poll this endpoint from your orchestrator to ensure the service is alive and its critical dependencies (Redis, vision AI API key) are accessible. The `startup_grace_period` helps prevent premature restarts.
-  * **AI Provider Dashboard**: Monitor your AI provider API usage and error rates directly from your AI provider's dashboard to identify potential issues or quota limits.
-  * **Redis Monitoring**: Monitor your Redis instance's memory usage and key activity for the `food_analysis:` prefix to ensure caching is working effectively.
-  * **Network Connectivity**: Verify connectivity between the Image Service container and Redis, vision AI API endpoints, and the User Service.
-  * **Gunicorn Workers**: Monitor Gunicorn worker processes. If `workers` or `threads` are too low, requests might queue up; if too high, it might exhaust resources. Adjust based on load and available resources. The `timeout` setting prevents workers from hanging indefinitely.
+`AI_SCREENED_RECIPE_DELIVERY_ENABLED` belongs to the User Service policy configuration. Do not treat it as an independent Image Service switch. Both services and compatible mobile clients must agree on the screened contract.
 
------
+### 11.3. Local development
 
-## 9\. Production Hardening & Incident History
+From the Image Service directory in the existing repository:
 
-The items below are resolved production issues, kept here as a record of the reasoning behind current behavior rather than as a changelog of code diffs.
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-  * **Nutrition Data Corruption (Q&A Follow-Up Path)**: A conditional guard intended to trigger a text-based nutrition retry only when an item's calorie value was genuinely zero was mis-indented, so the retry ran unconditionally for every item in the Q&A follow-up path. The retry's result then overwrote the item unconditionally — meaning vision-derived calorie and macro values (the core output of the AI analysis) were being silently replaced with a text-only estimate that never saw the image, for every item, on every Q&A-path request. The equivalent code in the non-Q&A path had the same guard correctly nested, which is what surfaced the discrepancy. Fixed by aligning the Q&A path with the already-correct non-Q&A path.
-  * **Unauthenticated Streaming Endpoint (Critical)**: `/generate-recipes` had no authentication despite its own docstring describing it as internal-only, making it a publicly reachable endpoint that would stream the model's output at the service's expense for any caller. Closed with dual-accept authentication (user JWT or internal secret).
-  * **Duplicated Vision AI Call**: `/analyze-ingredients` called the vision AI provider's ingredient-detection function twice per request, discarding the first result — doubling both latency and AI-provider spend on every request to that endpoint. Removed the redundant call.
-  * **Cache Key Mismatch**: The same endpoint's cache write used a different key than its cache read, so every request was a cache miss regardless of whether the image had been analyzed before — silently defeating the caching layer's purpose. Fixed so the write uses the same key the read checks.
-  * **Cache-Hit NameError**: On the cache-hit path, a variable used in the response was only ever assigned on the cache-miss path, so a cache hit raised an unbound-variable error and returned a 500 instead of the cached result. Fixed.
-  * **SSE Headers Set After Return**: The code setting Server-Sent Event headers (including `Connection: keep-alive`) sat after a `return` statement and was therefore unreachable, so the streaming response was missing headers that affect client-side buffering behavior. Restructured so the headers are actually applied.
-  * **Dead Duplicate Route**: `/submit-correction` was registered twice under different endpoint names — one forwarding corrections to the User Service, the other storing them locally for a planned custom-model training pipeline. Flask/Werkzeug silently resolves duplicate routes to whichever was registered first, so the local-storage handler never ran, and its backing table had not been receiving data despite the endpoint appearing to work end-to-end from the client's perspective.
+Configure secrets through the local environment or supported secret-loading mechanism, and start reachable Redis, User Service and Subscription Service instances. Include the repository's shared modules, error catalogue and reference modules in the deployment build context.
 
------
+For development only:
 
-*Created: July 4, 2025*
-*Last Updated: August 27, 2026*
+```bash
+python app.py
+```
+
+The direct Flask launch binds on port 8083. Use the repository's existing Docker/Gunicorn startup configuration for deployed environments rather than the development server.
+
+### 11.4. Railway deployment
+
+- Keep the Image Service as its own web-service process.
+- Use Railway private networking and the correct environment-specific references for backend dependencies.
+- Ensure required shared modules and service files are present in the container image.
+- Configure secrets without committing credentials or connection strings to the repository.
+- Align gateway and upstream timeouts with image processing and SSE behaviour.
+- Verify readiness and an authenticated test request after deploying.
+- Keep catalogue imports and scheduled ingestion in their intended worker/service, not in the Image Service request handler.
+
+Example operational checks:
+
+```bash
+curl -fsS "${IMAGE_SERVICE_URL}/health"
+curl -fsS "${IMAGE_SERVICE_URL}/readiness"
+```
+
+## 12. Security and privacy
+
+- Verify user JWTs before protected operations and scope user-specific actions to the authenticated identity.
+- Enforce entitlement before returning primary AI-powered analysis or generation, including cache hits.
+- Validate file content, dimensions and size before sending images to the model.
+- Treat model-generated strings and structured responses as untrusted input; validate the expected shape.
+- Use authenticated private service-to-service communication and protect secret material.
+- Keep the allergy decision authoritative in the User Service, with no silent transition from a rejected screened request to general generation.
+- Do not store user-specific Q&A or feedback state in an unscoped image-result cache.
+- Use private, no-store streaming responses for personalised recipe content.
+- Minimise logged information: use contextual events, request IDs, error codes and timings rather than images, tokens, credentials or detailed allergy records.
+
+Uploaded images are sent to an external AI provider for analysis. Privacy documentation should describe that processing, relevant storage and retention practices based on actual deployed configuration. Redis TTLs are not equivalent to a complete deletion or retention policy across all infrastructure.
+
+This architecture describes engineering controls, not a completed penetration test, medical certification or legal compliance determination.
+
+## 13. Observability and troubleshooting
+
+### 13.1. Probes and diagnostics
+
+| Endpoint | Behaviour |
+| --- | --- |
+| `/health` | Redis connectivity and JSON round-trip, OpenAI credential presence, optional User Service health diagnostic; returns HTTP 200 with a healthy/unhealthy payload |
+| `/readiness` | Checks Redis, configured OpenAI credentials and User Service health response; returns 200 when ready or 503 when dependencies fail |
+| `/metrics` | Operational telemetry when enabled and configured |
+
+A successful liveness response is not proof that all upstream dependencies are ready. Neither probe performs a real OpenAI recognition request. Use an authenticated integration smoke test to verify end-to-end functionality.
+
+Structured logs and errors support request correlation across the gateway and participating services. Capture the request ID and examine corresponding upstream dependency events rather than relying solely on a mobile error message.
+
+### 13.2. Common failure categories
+
+| Symptom / code | Investigation |
+| --- | --- |
+| `IMAGE_UPLOAD_MISSING`, `IMAGE_UPLOAD_INVALID` | Verify multipart field and actual image content |
+| `IMAGE_UPLOAD_TOO_LARGE`, `IMAGE_DIMENSIONS_TOO_LARGE` | Compare image size/dimensions with configured limits |
+| `IMAGE_SUBSCRIPTION_REQUIRED` | Check authenticated entitlement in the Subscription Service |
+| `IMAGE_NUTRITION_UNAVAILABLE` | Preserve unknown values and let the user review or reanalyse |
+| `IMAGE_QA_STORAGE_UNAVAILABLE` | Inspect Redis connectivity and session persistence |
+| `IMAGE_QA_SESSION_MISSING` | Check expiry and ownership; start a new analysis if needed |
+| `IMAGE_QA_ALREADY_ANSWERED`, `IMAGE_QA_CONCURRENT` | Avoid duplicate submissions; reconcile the current session state |
+| `IMAGE_MEAL_SAVE_UNCONFIRMED` | Check User Service persistence before retrying to avoid duplicate entries |
+| `IMAGE_CORRECTION_UNCONFIRMED` | Check downstream feedback/correction result using request correlation |
+| `USER_RECIPE_CATALOG_EMPTY` | Reviewed delivery lacks a populated release; inspect mode and catalogue separately from USDA food records |
+| `USER_RECIPE_SCREENED_NO_MATCH` | No eligible screened result; examine generation and screening diagnostics without reducing safeguards |
+| `USER_SUGGESTIONS_UNAVAILABLE` | Investigate the fresh eligibility response and service configuration |
+| Stream stalls or ends early | Inspect gateway buffering, connection lifecycle and stream error events |
+
+## 14. Verification and regression testing
+
+The following acceptance checks are recommended before a production release. They are a verification plan, not a report of newly executed tests.
+
+| Area | Expected result |
+| --- | --- |
+| Authentication and entitlement | Unauthenticated requests fail; known unentitled callers cannot receive primary AI-paid output; outage behaviour is tested separately |
+| Upload validation | Invalid file, empty upload, oversized image and unsupported format return distinct errors |
+| Food recognition | Representative single- and multi-component food images return compatible analysis fields |
+| Nutrition recovery | Valid initial estimates survive; incomplete estimates recover or become unavailable |
+| Q&A | New session ownership, valid/invalid answers, duplicate answers, skip, expiry and concurrent submissions behave correctly |
+| Deterministic computation | Repeated refinement does not compound portion adjustments or add speculative cooking fats |
+| Persistence | Optional save succeeds only with confirmed downstream storage; failed saves produce appropriate warnings |
+| Feedback | Feedback ID and correction options can be returned, correction submission reaches the User Service |
+| Cache | Repeated eligible requests reuse valid analysis; a new user's clarification session remains isolated |
+| Recipe policy | General, screened and reviewed modes maintain distinct delivery and provenance semantics |
+| Screened search | No match, unsupported mode, upstream failure or changed policy does not fall back to an unfiltered stream |
+| USDA enrichment | Complete, partial, unavailable and ambiguous matches remain distinguishable |
+| SSE | Recipe events, terminal event, error event and interrupted connection are handled correctly |
+| Mobile parity | Android and iOS display unknown nutrients, correction states and screened recipe limitations consistently |
+| Monitoring | Readiness, logs and metrics reflect dependency failures and request outcomes |
+
+Use synthetic fixtures for automated tests and consented, independently assessed examples for recognition evaluation. Include culturally diverse meals, composite dishes, different lighting, portion presentations and relevant language cases. Track nutrition estimation error separately from food identification accuracy and question usefulness.
+
+## 15. Engineering evolution
+
+| Earlier issue or limitation | Documented change |
+| --- | --- |
+| Text retry overwrote usable vision estimates | Conditional recovery protects complete initial estimates |
+| Missing values could become misleading zeros | Explicit nutrition availability and nullable compatibility fields |
+| Repeated clarification could compound adjustments | Baseline-based deterministic recomputation and atomic updates |
+| Speculative fat changes | Quantitative correction limited to established baseline quantities |
+| Duplicated ingredient detection work | Single detection call on cache miss |
+| Mismatched ingredient cache keys | Consistent read/write key and usable cache-hit response |
+| Streaming response headers set too late | Headers applied before return; terminal/error events defined |
+| Duplicate correction route registrations | One registered handler per path; legacy helper not represented as an active API |
+| Recipe-generation access inconsistencies | Protected generation route and fresh authoritative eligibility decision |
+| Generic recipe path could diverge from allergy policy | Delegated screened/reviewed search and result-mode checks |
+| AI-only recipe nutrition | Optional USDA reference enrichment with coverage and provenance |
+| Opaque failure handling | Structured error categories and request-correlated diagnostics |
+
+The December integration work reported successful screened meal recommendations and time-aware caching in the shared Meals experience. Those reports primarily establish User Service/mobile progress and are not evidence of independently measured Image Service recognition accuracy.
+
+## 16. Known limitations and roadmap
+
+| Current limitation | Proposed direction |
+| --- | --- |
+| Visual recognition cannot establish actual ingredient quantities | Evaluate portion-reference prompts and user-confirmed serving information |
+| Hidden ingredients and cross-contact cannot be verified from images | Preserve explicit unverified status, use independently sourced evidence and improve review workflows |
+| Automatic-save meal type is fixed to lunch in the supplied helper | Derive meal type from the approved user-selected or time-aware context and expose confirmed entry identity |
+| General macro suggestions use AI-provided constraints rather than the screened policy | Align allergy-sensitive uses with the authoritative User Service contract |
+| Confidence is not a measured accuracy percentage | Build an independently labelled evaluation dataset and calibrate confidence |
+| Some cultural food terms are absent from reference datasets or ambiguous | Expand curated mappings and representative evaluation across cuisines |
+| USDA recipe totals depend on ingredient matching and assumptions | Improve mapping quality and distinguish ingredient-weight estimates from measured prepared-food values |
+| Feedback capture does not train a model automatically | Build controlled feedback evaluation and versioned model/prompt improvement |
+| Ingredient cache key does not include locale in the supplied handler | Evaluate localisation-aware cache versioning before changing compatibility |
+| Health only checks configured OpenAI credentials | Add separate bounded synthetic provider checks and alerting |
+| Entitlement dependency outage policy permits fail-open behaviour | Review the availability versus entitlement enforcement trade-off |
+| Entitlement and correction routes have different guard patterns | Review entitlement, rate limiting and abuse controls across every generation surface |
+
+The long-term objective is a culturally inclusive, transparent and increasingly useful food recognition experience across Android and iOS. Improvements should be demonstrated through regression testing and measured evaluation rather than unsupported claims of precision.
+
+---
+
+*Original documentation created: 4 July 2025.*
+
+*Documentation updated: 30 December 2026.*
